@@ -617,6 +617,10 @@ tavily:
   search_depth: advanced
 x_browser:
   browser_engine: chromium
+  # 2026-11-29：默认 False（有头）。headless=True 时 x.com 直接 403 且 body 全空，
+  # 同代理 IP 下 curl 是 200 ⇒ 拦的是 headless 指纹不是 IP。
+  # 服务器无显示器，有头模式需 xvfb-run 包裹启动。
+  headless: false
   data_dir: data/x_browser
   enabled: false
   explore_keywords: []

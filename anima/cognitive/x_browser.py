@@ -453,9 +453,17 @@ class XBrowserSession:
             args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
             if self.proxy:
                 args.append(f"--proxy-server={self.proxy}")
+            # 2026-11-29：headless 必须可配，且默认 False。
+            #
+            # 生产实测（同一代理 IP、同一 profile、同一 UA）：
+            #   headless=True  -> x.com 返回 403，body 全空（连登录页都打不开）
+            #   headless=False -> x.com 返回 200，页面正常渲染
+            # 而 curl 走同一代理是 200 => 拦的不是 IP，是 headless 指纹。
+            # patchright 的反检测在 headless 下仍被 X 识别。
+            # 有头模式需 Xvfb（服务器无显示器），由启动侧用 xvfb-run 包裹。
             ctx = await pw.chromium.launch_persistent_context(
                 str(self.profile_dir),
-                headless=True,
+                headless=bool(getattr(self.config, "headless", False)),
                 args=args,
                 viewport={"width": 1280, "height": 900},
                 user_agent=(
@@ -795,6 +803,18 @@ class XBrowserSession:
     async def _is_logged_in(page) -> bool:
         """判断登录态：优先查会话 cookie（auth_token/ct0）——权威；URL/正文粗判兜底。"""
         # 权威判据：context 里有 X 登录凭据 cookie
+        # 🔴 2026-11-29：**先查 URL 是否被重定向到登录流**，再信 cookie。
+        #
+        # 原实现只要 context 里有 auth_token 就返回 True —— 但 X 会在
+        # 服务端撤销 token（改密/异常登录/长期不用），cookie 仍在本地却已失效。
+        # 生产实证：判据报 logged_in=True 长达 3 个月，实际每次都被重定向到
+        # /i/jf/onboarding/web?mode=login，搜索永远 0 结果 —— 假阳性掩盖了真问题。
+        try:
+            _u = (page.url or "")
+            if "i/flow/login" in _u or "/login" in _u or "onboarding" in _u:
+                return False
+        except Exception:
+            pass
         try:
             cookies = await page.context.cookies()
             names = {c.get("name", "") for c in cookies if "x.com" in c.get("domain", "") or "twitter" in c.get("domain", "")}
@@ -949,12 +969,33 @@ class XBrowserSession:
             return False
 
     async def _ensure_logged_in(self, page) -> None:
-        """若当前在登录页：先尝试 cookie 文件注入（持久登录态），再自动重登（保号自愈）。"""
+        """若当前在登录页：先尝试 cookie 文件注入（持久登录态），再自动重登（保号自愈）。
+
+        🔴 2026-11-29 关键修复：**注入后必须重新加载页面**。
+
+        原实现只 add_cookies 不 reload —— 浏览器已经拿到的登录页 DOM 不会因为
+        新 cookie 而改变，于是 `_is_logged_in` 看到的仍是登录页。
+        更糟的是旧版 `_is_logged_in` 只看 cookie 存在就报 True，
+        于是「注入成功但页面仍是登录页」这种状态被当成已登录放过去，
+        后续搜索必然 0 结果。
+
+        正确顺序：注入 -> 重新 goto 首页 -> 再判登录态 -> 仍不行才自动登录。
+        """
         try:
-            if not await self._is_logged_in(page):
-                await self._inject_cookies(page)
-                if not await self._is_logged_in(page):
-                    await self._do_login(page)
+            if await self._is_logged_in(page):
+                return
+            _injected = await self._inject_cookies(page)
+            if _injected:
+                # 注入后必须重新加载，cookie 才会对已发出的请求生效
+                try:
+                    await page.goto("https://x.com/home", timeout=45000, wait_until="domcontentloaded")
+                    await asyncio.sleep(3)
+                except Exception:
+                    logger.debug("X 注入后重载失败（继续判登录态）", exc_info=True)
+            if await self._is_logged_in(page):
+                logger.info("X 登录态由 cookie 注入恢复")
+                return
+            await self._do_login(page)
         except Exception:  # noqa: BLE001
             logger.warning("X _ensure_logged_in 异常，已隔离")
 

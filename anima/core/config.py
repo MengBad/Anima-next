@@ -1115,6 +1115,12 @@ class XBrowserConfig(BaseModel):
     # 浏览器引擎：chromium（patchright stealth，默认）或 firefox（gecko 指纹，
     # 对 X 风控更友好——X 认真 Firefox 但挡 chromium 自动化）。切换需对应 playwright 二进制已安装。
     browser_engine: str = Field(default="chromium", pattern="^(chromium|firefox)$")
+    # 🔴 2026-11-29 新增：**默认 False（有头模式）**。
+    # 生产实测：headless=True 时 x.com 直接 403 且 body 全空（连登录页都打不开），
+    #          headless=False 时 200 且页面正常。同一代理 IP 下 curl 是 200
+    #          ⇒ 拦的不是 IP，是 headless 指纹。
+    # 服务器无显示器，有头模式需用 xvfb-run 包裹启动。
+    headless: bool = False
     # 账号凭据（用于会话失效时自动重登，保号自愈）。生产 config 中配置。
     username: str = ""
     password: str = ""

@@ -277,7 +277,12 @@ Group=anima
 # 手动加的行会丢 env，导致 LLM echo 模式 + 心跳不启动（2026-08-13 事故）。
 EnvironmentFile=-{remote_root}/.secrets
 WorkingDirectory={remote_root}
-ExecStart={remote_root}/venv/bin/python -m anima start --config {remote_root}/config.yaml
+# 2026-11-29：x_browser 必须跑有头模式（headless 被 x.com 403）。
+# 服务器无显示器 => 用 xvfb-run 提供虚拟 display。
+# xvfb-run -a 会自动挑一个空闲 display 号，不与其他 X 服务冲突。
+# 注意：不要把 Run/ExecStart 依赖外部的 xlogin-xvfb.service —— 那是临时排查用的，
+#       已在 2026-11-29 关闭。Xvfb 由 xvfb-run 按需拉起，随服务生命周期。
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1366x900x24" {remote_root}/venv/bin/python -m anima start --config {remote_root}/config.yaml
 Restart=on-failure
 RestartSec=10
 # 看门狗：事件循环死锁（CPU 自旋/同步阻塞）时收不到 WATCHDOG=1 心跳，
