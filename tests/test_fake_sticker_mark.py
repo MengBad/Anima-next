@@ -226,3 +226,63 @@ def test_http_image_tag_also_stripped():
     assert n >= 1
     assert "<img" not in out.lower()
     assert "哈哈" in out
+
+
+def test_strips_upstream_trace_marker():
+    """上游防滥用轨迹标记（Antigravity `<!--sh:...-->`）不得进入用户可见正文。
+
+    2026-11-29 生产实证：切到 gemini-4-hydrogen 后，每条回复尾部都带
+    `<!--sh:<26位>-->`，id 每次不同 —— 那是上游的请求追踪/反滥用凭证，
+    不是本项目模板残留。**请求侧必须保留**（维持会话连续性），
+    只在出站正文剥离，避免 QQ 里出现 HTML 注释。
+    """
+    raw = "OK<!--sh:wziuxbjnvgtnahtpdopsxdufsbzr-->"
+    out, n = _strip_fake_sticker_mark(raw)
+    assert n >= 1
+    assert "<!--sh" not in out
+    assert out.strip() == "OK"
+
+
+def test_strips_upstream_trace_marker_variants():
+    """`<!--sp:...-->` 与夹在正文中间的形态同样要清掉，且不误伤正文。"""
+    raw = "前<!--sp:abc123def456:p:0:s-->中间正文<!--sh:zzz999yyy888-->后"
+    out, n = _strip_fake_sticker_mark(raw)
+    assert n >= 2
+    assert "<!--" not in out
+    assert "前" in out and "中间正文" in out and "后" in out
+
+
+def test_upstream_marker_not_overstripped():
+    """普通 HTML 注释与常规标签不该被这条规则误删。"""
+    raw = "这个 <!-- 普通注释 --> 和 <div> 都该留着"
+    out, _n = _strip_fake_sticker_mark(raw)
+    assert "普通注释" in out
+    assert "<div>" in out
+
+
+
+def test_gateway_strips_trace_marker_in_onebot_segments():
+    """gateway 出站净化必须覆盖 OneBot11 真实段结构 `{type,data:{text}}`。
+
+    2026-11-29 实测：早期 `_filter_outbound_message` 只认扁平 `seg["text"]`，
+    导致 list 形态出站绕过净化，上游轨迹标记 `<!--sh:...-->` 直接进 QQ。
+    """
+    from anima.core.gateway import _filter_outbound_message
+
+    mk = "<!--sh:wziuxbjnvgtnahtpdopsxdufsbzr-->"
+    # OneBot11 真实形态
+    out = _filter_outbound_message([{"type": "text", "data": {"text": "回答" + mk}}])
+    assert out == [{"type": "text", "data": {"text": "回答"}}]
+
+    # 扁平形态同样要净化
+    out2 = _filter_outbound_message([{"type": "text", "text": "回答" + mk}])
+    assert out2 == [{"type": "text", "text": "回答"}]
+
+    # 纯标记段过滤后为空 → 整段丢弃
+    out3 = _filter_outbound_message([{"type": "text", "data": {"text": mk}}])
+    assert out3 == []
+
+    # 非文本段不受影响
+    img = {"type": "image", "data": {"file": "a.jpg"}}
+    assert _filter_outbound_message([img]) == [img]
+

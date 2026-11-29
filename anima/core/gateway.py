@@ -96,14 +96,28 @@ def _filter_outbound_message(message: "str | list[dict]") -> "str | list[dict]":
             if seg_type not in _ALLOWED_SEG_TYPES:
                 logger.warning("[出站] 丢弃未授权消息段类型: %s", seg_type)
                 continue
-            if seg_type == "text" and isinstance(seg.get("text"), str):
-                new_seg = dict(seg)
-                filtered = filter_inner_monologue(seg["text"])
+            if seg_type == "text":
+                # OneBot11 真实段结构是 {"type":"text","data":{"text":...}}；
+                # 早期实现只认扁平 seg["text"]，导致 list 形态出站绕过内容净化
+                # —— 2026-11-29 实测：上游轨迹标记 <!--sh:...--> 因此仍进 QQ。
+                # 这里两种形态都净化，且只改副本、不动入参。
+                if isinstance(seg.get("data"), dict) and isinstance(seg["data"].get("text"), str):
+                    new_seg = dict(seg)
+                    new_seg["data"] = dict(seg["data"])
+                    raw_text = new_seg["data"]["text"]
+                    holder, key = new_seg["data"], "text"
+                elif isinstance(seg.get("text"), str):
+                    new_seg = dict(seg)
+                    raw_text = new_seg["text"]
+                    holder, key = new_seg, "text"
+                else:
+                    out.append(seg)
+                    continue
+                filtered = filter_inner_monologue(raw_text)
                 text = filtered if filtered is not None else ""
-                text = _sanitize_seg_text(text)
-                new_seg["text"] = text
+                holder[key] = _sanitize_seg_text(text)
                 # 过滤后为空文本的段直接丢弃（独白段不发送）
-                if new_seg["text"].strip():
+                if holder[key].strip():
                     out.append(new_seg)
             else:
                 out.append(seg)

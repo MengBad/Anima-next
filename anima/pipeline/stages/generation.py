@@ -646,6 +646,16 @@ _FAKE_STICKER_PAREN_RE = re.compile(
 #: 出站正文这条路径此前无任何检查。此处补齐。
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.I)
 _FILE_URL_RE = re.compile(r"file://[^\s\"<>']+", re.I)
+#: 上游防滥用 / 会话轨迹标记（2026-11-29 生产实证）
+#:
+#: Antigravity 类供应商会在**响应正文**尾部追加 `<!--sh:<26位>-->` / `<!--sp:...-->`。
+#: 每次调用 id 都不同，属于上游侧的请求追踪与反滥用凭证，**不是**本项目的模板残留。
+#:
+#: 关键区分：
+#:   · **请求侧**绝不能剥 —— 那是维持会话连续性与账号安全的一部分；
+#:   · **用户可见文本**必须剥 —— QQ 里出现 HTML 注释是纯噪音。
+#: 因此只在本函数（出站正文清理）里处理，不碰任何出站 prompt / 历史回放。
+_UPSTREAM_TRACE_MARK_RE = re.compile(r"<!--s[ph]:[0-9A-Za-z:_-]{6,}?-->")
 
 
 def _strip_fake_sticker_mark(text: str) -> tuple[str, int]:
@@ -679,6 +689,11 @@ def _strip_fake_sticker_mark(text: str) -> tuple[str, int]:
     n += _n3
     out, _n4 = _FILE_URL_RE.subn("", out)
     n += _n4
+
+    # 4) 上游轨迹/反滥用标记（Antigravity 等；见 _UPSTREAM_TRACE_MARK_RE 注释）。
+    #    只清用户可见正文，请求侧与历史回放保持原样。
+    out, _n5 = _UPSTREAM_TRACE_MARK_RE.subn("", out)
+    n += _n5
 
     if n:
         # 剥完可能留下「……  」这类尾随空白/重复标点
