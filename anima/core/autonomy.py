@@ -1713,7 +1713,7 @@ class Heartbeat:
         # 本函数让位即可，不要再催一次。
         try:
             if self._rainyun_signin_mark().get("last_date") == _today:
-                logger.info("[雨云] 自动签到今日已跑过，跳过手动提醒")
+                logger.debug("[雨云] 自动签到今日已跑过，跳过手动提醒")   # 2026-11-29: INFO->DEBUG，稳态不刷屏
                 return
         except Exception:
             logger.debug("[雨云] 读自动签到标记失败（继续提醒）", exc_info=True)

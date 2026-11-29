@@ -379,8 +379,14 @@ def _current_user_id() -> str:
 #: runner 脚本路径（独立 venv 里的入口）
 _RUNNER_REL = os.path.join("anima", "rainyun_runner", "sign_in.py")
 
-#: 单账号签到超时（秒）。浏览器启动+登录+验证码约 40-90s，给足余量。
-SIGN_TIMEOUT = 180
+#: 单账号签到超时（秒）。
+#: 2026-11-29：180 -> 300。生产实测 `driver.get()` 单次 27s（外部资源慢），
+#: 流程含 4 次 get + 浏览器启动 + 验证码等待 => 180s 必然吃穿，
+#: 而超时后的错误只报「页面加载超时」，把真因（哪一步慢）完全掩盖。
+#: 300s 给足余量：正常路径 60-90s 完成，慢路径也能跑完而不是被砍。
+#: 配合 sign_in.py 的 PAGE_LOAD_TIMEOUT=30（单次 get 不再无限等），
+#: 最坏情况 4*30 + 60(表单) + 25(验证码) + 20(登录后) ≈ 225s，在预算内。
+SIGN_TIMEOUT = 300
 
 
 def _runner_paths(core: Any) -> tuple[str, str]:

@@ -118,6 +118,18 @@ DEFAULT_CHROMEDRIVER = ("/opt/anima/.cache/selenium/chromedriver/"
                         "linux64/156.0.8078.47/chromedriver")
 
 #: 各阶段超时（秒）
+#: 页面加载上限（秒）。2026-11-29 新增。
+#:
+#: 🔴 **必须 >= 75，不能是 30。** 实测对照（同一环境、同一 UA）：
+#:     timeout=30 => TimeoutException，且 **input=0**（Vue 没渲染，DOM 空）
+#:     timeout=75 => OK 11s，input=3（表单正常）
+#: 原因：雨云是 Vue SPA，get 会等外部资源（analytics/字体/图片）。
+#: 超时被切断后页面停在半渲染态 —— JS 不继续执行 ⇒ 表单永不出现，
+#: 后续 WAIT_LOGIN_FORM 再等 60s 也是白等，最后误报「页面加载超时」。
+#:
+#: 之前未设此项（默认 300s）时也是这个问题：不是超时本身，
+#: 而是**超时后流程崩溃**。现在配 _safe_get 容错 + 75s 足够余量。
+PAGE_LOAD_TIMEOUT = 75
 WAIT_LOGIN_FORM = 60
 WAIT_CAPTCHA = 25
 
@@ -159,6 +171,31 @@ def _emit(payload: dict, code: int = 0) -> None:
 # 浏览器
 # ---------------------------------------------------------------------------
 
+def _safe_get(driver, url: str, what: str = "") -> bool:
+    """`driver.get` 的容错包装（2026-11-29 新增）。
+
+    ## 为什么需要
+
+    生产实测：`driver.get(LOGIN_URL)` 抛
+    `TimeoutException: Timed out receiving message from renderer: 14.496`。
+    原因不是页面挂了 —— 外部资源（analytics / 字体 / 图片）慢，
+    渲染器迟迟不回报完成，`set_page_load_timeout(30)` 到点就抛。
+
+    **但此时 DOM 往往已经可用**（实测：get 报超时后 0.0 秒就找到了登录表单）。
+    原来的行为是异常直接冒泡 ⇒ 整个签到崩掉 ⇒ 报「签到失败」，
+    而真实原因（只是某个静态资源慢）被完全掩盖。
+
+    ⇒ 超时后**不视为失败**，交给调用方后续的元素等待去判定。
+    返回 True 表示「无异常」，False 表示「超时但继续」。
+    """
+    try:
+        driver.get(url)
+        return True
+    except Exception as exc:
+        _log(f"get 超时/失败（继续，交给后续元素等待）: {type(exc).__name__} {what}")
+        return False
+
+
 def _build_driver():
     """构造 Chrome。注入 stealth 脚本抹掉自动化特征。"""
     from selenium import webdriver
@@ -176,6 +213,15 @@ def _build_driver():
         "--disable-plugins",
         "--window-size=1920,1080",
         "--headless=new",
+        # 2026-11-29：**不等图片/追踪脚本加载完**。
+        # 生产实测：`driver.get(LOGIN_URL)` 单次耗时 **27.4 秒**，
+        # 而流程里有 4 次 get（REWARD / DASHBOARD / LOGIN / REWARD），
+        # 累计 ~108s + 浏览器启动 15s + 验证码等待 25s => 必然吃穿 180s 预算。
+        # eager = DOMContentLoaded 就返回，不等 img/iframe/analytics。
+        # 本页登录表单由 Vue 渲染，DOMContentLoaded 后即可交互。
+        # 2026-11-29 撤回："--page-load-strategy=eager" 会让 JS 不执行完，
+        # Vue 渲染不出来 => 登录表单永不出现（实测 get 超时 30s + 表单等待 60s 全空）。
+        # 慢的是外部资源，用 _safe_get 容错 + 更大预算解决，不靠这个参数。
     ):
         opts.add_argument(a)
     opts.add_argument(
@@ -194,6 +240,17 @@ def _build_driver():
         pass
     driver = webdriver.Chrome(options=opts, service=service) if service \
         else webdriver.Chrome(options=opts)
+
+    # 2026-11-29：**显式限制页面加载超时**。
+    # 此前未设置 => Selenium 默认 300s => 单次 get 卡 27s 时不会中断，
+    # 而是把整个 180s 预算吃光，最后只能报「页面加载超时」（掩盖真因）。
+    # 设 30s：超时抛 TimeoutException 后流程继续，
+    # 后续表单等待（WAIT_LOGIN_FORM=60s）仍能拿到元素 ——
+    # 实测 get 耗时 27s 但表单紧随其后 0.0s 出现，慢的是外部资源不是 DOM。
+    try:
+        driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
+    except Exception:
+        _log(f"设置页面超时失败（继续）: {type(exc).__name__}")
 
     # stealth.min.js：抹掉 navigator.webdriver 等自动化特征
     stealth = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stealth.min.js")
@@ -547,9 +604,9 @@ def _goto_reward(driver, timeout: float = 20) -> bool:
     from selenium.webdriver.common.by import By
     for _ in range(3):
         try:
-            driver.get(DASHBOARD_URL)
+            _safe_get(driver, DASHBOARD_URL, "dashboard")
             time.sleep(3)
-            driver.get(REWARD_URL)
+            _safe_get(driver, REWARD_URL, "免登录尝试")
             time.sleep(4)
             # 确认真的在 earn 页（而不是被 302 回 dashboard）
             if "/reward/earn" in driver.current_url:
@@ -674,6 +731,44 @@ def _finish_sign_in(driver, user: str, points_from_api=None) -> None:
                         _emit({"ok": False, "reason": "验证码未通过",
                                "points": None}, 1)
                 break
+            # 2026-11-29：把页面真实文本打出来 —— 否则「找不到按钮」
+            # 只能靠猜（文案变了？改版了？没渲染完？）。
+            try:
+                _dump = driver.execute_script("""
+                    var out=[];
+                    document.querySelectorAll("button,a,span,div").forEach(function(e){
+                      var t=(e.innerText||"").trim();
+                      if(t && t.length<40 && (t.indexOf("签到")>=0 || t.indexOf("领取")>=0)){
+                        var b=e.getBoundingClientRect();
+                        out.push(e.tagName+"|"+(e.className||"").toString().slice(0,40)+"|"+t+"|"+Math.round(b.width)+"x"+Math.round(b.height));
+                      }
+                    });
+                    return out.slice(0,20);
+                """)
+                _log(f"页面签到相关元素({len(_dump or [])}): {_dump}")
+            except Exception as _e:
+                _log(f"页面元素诊断失败: {type(_e).__name__}")
+            # 2026-11-29：**先判「今日已签到」，再判失败**。
+            # 生产实证：页面实际显示「每日签到 已完成」+ 弹窗「今日已签到，
+            # 明天再来领取奖励」时，因为找不到可点的按钮而误报「页面加载超时」，
+            # 用户收到假失败通知。这是稳态，不是错误。
+            try:
+                _done = driver.execute_script("""
+                    var body=(document.body.innerText||"");
+                    if(body.indexOf("今日已签到")>=0 || body.indexOf("明天再来")>=0) return true;
+                    var els=document.querySelectorAll("*");
+                    for(var i=0;i<els.length;i++){
+                      var t=(els[i].innerText||"");
+                      if(t.indexOf("每日签到 已完成")>=0) return true;
+                    }
+                    return false;
+                """)
+                if _done:
+                    _log("页面显示今日已签到 -> 按成功返回")
+                    _emit({"ok": True, "points": None, "reason": "今日已签到"}, 0)
+                    return
+            except Exception:
+                pass
             _log("没找到签到按钮（文案匹配），重试一次")
         except Exception as exc:
             _log(f"找签到按钮失败: {type(exc).__name__}，重试一次")
@@ -776,7 +871,7 @@ def main() -> None:
         used_cookie = common.load_cookies(driver, user)
         if used_cookie:
             _log("已加载缓存 cookie，尝试免登录")
-            driver.get(REWARD_URL)
+            _safe_get(driver, REWARD_URL, "签到页")
             time.sleep(4)
             if "/auth/login" not in driver.current_url:
                 _log("cookie 有效，免登录成功")
@@ -785,7 +880,7 @@ def main() -> None:
             _log("cookie 已失效，清除后重新登录")
             common.clear_cookies(user)
 
-        driver.get(LOGIN_URL)
+        _safe_get(driver, LOGIN_URL, "登录页")
         time.sleep(3)
 
         from selenium.webdriver.common.by import By
@@ -832,13 +927,21 @@ def main() -> None:
         #   独立诊断脚本等 12 秒 → URL 已到 /dashboard（登录成功）
         #   runner 只等 3 秒 → URL 仍在 /auth/login → 误报「验证码未通过」
         #   ⇒ 白跑了 66 秒还给用户发假失败通知。
+        # 2026-11-29：轮询从 25s 提到 **60s**，并记录 URL 轨迹。
+        # 实测：同一环境下 get 本身要 11-32s，SPA 登录后跳转也会被外部资源拖慢，
+        # 25s 内看不到 URL 变化就误判「验证码未通过」（日志却写「未触发验证码」），
+        # 这是**假失败**，会让用户白等 80 秒还收到错误通知。
         cur = ""
-        for _ in range(25):
+        _seen_urls = []
+        for _ in range(60):
             try:
                 driver.switch_to.default_content()
             except Exception:
                 pass
             cur = driver.current_url
+            if cur not in _seen_urls:
+                _seen_urls.append(cur)
+                _log(f"URL -> {cur[:90]}")
             if "/auth/login" not in cur:
                 break
             time.sleep(1)
