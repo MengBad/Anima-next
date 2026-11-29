@@ -61,6 +61,17 @@ FAMILIARITY_MIN = 0.03             # 下限保护
 FAMILIARITY_MAX = 1.0              # 上限（原语义）
 
 
+#: 互动量豁免门槛：互动次数 >= 此值不再判「关系破裂」。
+#: 🔴 2026-11-29：修复死锁。
+#: 背景：trust 下限硬编码 0.1 < 破裂阈值 0.3，且回升只靠「谢谢/厉害」等
+#: 特定词 +0.01（需 21 次）—— 而只要仍判破裂，familiarity 就不涨，
+#: valence 也难改善 ⇒ **永不可逆**。
+#: 生产实证：某 uid 互动 802 次 familiarity 卡在 0.030（最低值）。
+#: 语义：一个人跟你聊了几百次，再怎么说也「不陌生」了。
+#: 只豁免 familiarity 增益，不影响 trust/valence 的独立演进。
+RELATIONSHIP_FAMILIAR_BYPASS_INTERACTIONS = 50
+
+
 def relationship_broken(rel: Relation, *, bad_trust: float = None,
                         bad_valence: float = None) -> bool:
     """关系是否已破裂（供 touch() 决定是否继续累积熟悉度）。
@@ -71,6 +82,14 @@ def relationship_broken(rel: Relation, *, bad_trust: float = None,
     """
     bt = FAMILIARITY_BAD_TRUST if bad_trust is None else float(bad_trust)
     bv = FAMILIARITY_BAD_VALENCE if bad_valence is None else float(bad_valence)
+    # 🔴 2026-11-29：**高频互动豁免**。
+    # 聊了几百次的人不该被判「破裂」——那是机制死锁，不是真实关系。
+    try:
+        _n = int(getattr(rel, "interaction_count", 0) or 0)
+    except (TypeError, ValueError):
+        _n = 0
+    if _n >= RELATIONSHIP_FAMILIAR_BYPASS_INTERACTIONS:
+        return False
     try:
         trust = float(getattr(rel, "trust", 0.5))
         valence = float(getattr(rel, "valence", 0.0))
@@ -315,6 +334,9 @@ class RelationEngine:
             # 「互动越多越疏远」且永不可逆（trust 涨不到 0.3 就永远判破裂）。
             # 实证：某 uid 互动 802 次 familiarity 卡在 0.030（最低值）。
             # 改为 0：破裂只抑制增益、不倒扣。真正疏远仍由 gap_days 负责。
+            # 破裂（且未达互动豁免门槛）：**不倒扣、也不增长**。
+            # 原为 -0.01 会导致「越聊越生疏」的不可逆死锁（已实测确认）。
+            # 达到 RELATIONSHIP_FAMILIAR_BYPASS_INTERACTIONS 后不再走这里。
             base_gain = 0.0
         floor = float(getattr(cfg, "familiarity_min", FAMILIARITY_MIN))
         rel.familiarity = max(

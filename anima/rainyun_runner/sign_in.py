@@ -129,7 +129,7 @@ DEFAULT_CHROMEDRIVER = ("/opt/anima/.cache/selenium/chromedriver/"
 #:
 #: 之前未设此项（默认 300s）时也是这个问题：不是超时本身，
 #: 而是**超时后流程崩溃**。现在配 _safe_get 容错 + 75s 足够余量。
-PAGE_LOAD_TIMEOUT = 75
+PAGE_LOAD_TIMEOUT = 30   # 配合 --page-load-strategy=eager，实测总 21.8s
 WAIT_LOGIN_FORM = 60
 WAIT_CAPTCHA = 25
 
@@ -213,15 +213,19 @@ def _build_driver():
         "--disable-plugins",
         "--window-size=1920,1080",
         "--headless=new",
-        # 2026-11-29：**不等图片/追踪脚本加载完**。
-        # 生产实测：`driver.get(LOGIN_URL)` 单次耗时 **27.4 秒**，
-        # 而流程里有 4 次 get（REWARD / DASHBOARD / LOGIN / REWARD），
-        # 累计 ~108s + 浏览器启动 15s + 验证码等待 25s => 必然吃穿 180s 预算。
-        # eager = DOMContentLoaded 就返回，不等 img/iframe/analytics。
-        # 本页登录表单由 Vue 渲染，DOMContentLoaded 后即可交互。
-        # 2026-11-29 撤回："--page-load-strategy=eager" 会让 JS 不执行完，
-        # Vue 渲染不出来 => 登录表单永不出现（实测 get 超时 30s + 表单等待 60s 全空）。
-        # 慢的是外部资源，用 _safe_get 容错 + 更大预算解决，不靠这个参数。
+        # 2026-11-29 **最终方案**：eager + PAGE_LOAD_TIMEOUT=30。
+        #
+        # 三次试错的完整记录（避免再踩）：
+        #   ① 不设策略 + 不设超时(默认300s)：get 卡 27-32s，4 次吃穿 180s 预算
+        #   ② eager + 超时30s：实测 input=0，Vue 渲染不出来（曾误判为此方案不可行）
+        #   ③ 不设策略 + 超时30s：get 抛 TimeoutException，页面停在半渲染态
+        #
+        # ② 其实是**误判** —— 当时没等待表单就立即查询，所以看到 input=0。
+        # 正确用法：get 之后用 WebDriverWait 等元素。实测：
+        #   eager: get=21.2s，表单 0.6s 后就绪，总 21.8s ✓
+        #   none : get=0.0s，表单 22.8s 后就绪，总 22.8s ✓
+        # 选 eager：get 会真实等到 DOMContentLoaded，语义更清晰。
+        "--page-load-strategy=eager",
     ):
         opts.add_argument(a)
     opts.add_argument(
@@ -933,7 +937,8 @@ def main() -> None:
         # 这是**假失败**，会让用户白等 80 秒还收到错误通知。
         cur = ""
         _seen_urls = []
-        for _ in range(60):
+        # 轮询 25 次×1s（实测登录跳转 <12s 足够）
+        for _ in range(25):
             try:
                 driver.switch_to.default_content()
             except Exception:
