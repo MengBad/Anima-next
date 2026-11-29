@@ -41,23 +41,35 @@ def _rel(monkeypatch, familiarity, trust, valence):
 # ---------------------------------------------------------------------------
 
 def test_familiarity_does_not_grow_when_trust_broken():
-    """信任见底（trust <= 0.3）的用户，交互后熟悉度不得继续上涨。"""
+    """信任见底（trust <= 0.3）的用户，交互后熟悉度不得继续上涨。
+
+    2026-11-29 语义修正：断言从「必须下降」改为「必须不增长」。
+    原实现用 -0.01 倒扣，导致**机制性死锁** —— 实证某 uid 互动 802 次
+    familiarity 卡在 0.030（最低值），且永不可逆（trust 下限 0.1 < 阈值 0.3，
+    涨不回来就永远判破裂）。真正的疏远由 gap_days（久未联系）负责。
+    本断言保护的原意「骂它不该喂熟悉度」由「不增长」同样满足。
+    """
     eng = RelationEngine("data")
-    r = _rel(None, familiarity=1.0, trust=0.1, valence=0.2)
+    r = _rel(None, familiarity=0.8, trust=0.1, valence=0.2)
     eng._relations[4242] = r
+    before = r.familiarity
     eng.touch(4242, "你又骗我")
-    assert r.familiarity < 1.0, (
+    assert r.familiarity <= before, (
         "信任见底的用户熟悉度仍在上涨 ⇒ 「骂它反而喂它熟悉度」的正反馈环未切断"
     )
 
 
 def test_familiarity_does_not_grow_when_valence_negative():
-    """情绪显著负面（valence <= -0.3）的用户，交互后熟悉度不得继续上涨。"""
+    """情绪显著负面（valence <= -0.3）的用户，交互后熟悉度不得继续上涨。
+
+    同上一项：2026-11-29 语义修正为「不增长」，避免死锁。
+    """
     eng = RelationEngine("data")
     r = _rel(None, familiarity=0.9, trust=0.8, valence=-0.5)
     eng._relations[4242] = r
+    before = r.familiarity
     eng.touch(4242, "随便啦")
-    assert r.familiarity < 0.9
+    assert r.familiarity <= before
 
 
 # ---------------------------------------------------------------------------

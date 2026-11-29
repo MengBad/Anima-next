@@ -311,8 +311,11 @@ class RelationEngine:
             bad_valence=float(getattr(cfg, "familiarity_bad_valence",
                                   FAMILIARITY_BAD_VALENCE)),
         ):
-            base_gain = float(getattr(cfg, "familiarity_bad_gain",
-                                    FAMILIARITY_BAD_GAIN))
+            # 2026-11-29：修复死锁。原为 familiarity_bad_gain(-0.01)，导致
+            # 「互动越多越疏远」且永不可逆（trust 涨不到 0.3 就永远判破裂）。
+            # 实证：某 uid 互动 802 次 familiarity 卡在 0.030（最低值）。
+            # 改为 0：破裂只抑制增益、不倒扣。真正疏远仍由 gap_days 负责。
+            base_gain = 0.0
         floor = float(getattr(cfg, "familiarity_min", FAMILIARITY_MIN))
         rel.familiarity = max(
             floor, min(float(getattr(cfg, "familiarity_max", FAMILIARITY_MAX)),
