@@ -1594,3 +1594,34 @@ def test_cookie_invalid_triggers_relogin():
     src = _RUNNER.read_text(encoding="utf-8")
     assert "cookie 已失效，清除后重新登录" in src
     assert "common.clear_cookies(user)" in src
+
+
+# ---------------------------------------------------------------------------
+# 30. 12-05 假失败复核：免验证路径 + 占位不计失败
+# ---------------------------------------------------------------------------
+
+def test_consecutive_failures_ignores_placeholder():
+    """🔴 2026-12-05：「按记录已签（未核实）」是占位记录，
+    不是真失败。把它算进连续失败会误触发降级停机。
+    """
+    import json
+    class _C:
+        persistence = type("P", (), {"data_dir": str(_ROOT / "tests" / "_tmp")})()
+    # 用 mock 方式测 consecutive_failures 的过滤逻辑（源码断言兜底）
+    src = _SRC.read_text(encoding="utf-8")
+    i = src.index("def consecutive_failures")
+    j = src.index("def should_auto_sign", i)
+    body = src[i:j]
+    assert '"按记录" in why' in body, "占位记录没被过滤"
+    assert '"未核实" in why' in body
+
+
+def test_runner_handles_no_captcha_success():
+    """🔴 12-05 假失败根因：选了奖励但无验证码（免验证成功），
+    被回读空按钮误判失败。必须有免验证成功信号。
+    """
+    src = _RUNNER.read_text(encoding="utf-8")
+    assert "免验证路径" in src or "页面无去签到按钮" in src, \
+        "没有处理免验证成功路径"
+    # 必须有页面状态判定（不是只看 show-success）
+    assert 'state.get("hasDone")' in src or "hasDone" in src

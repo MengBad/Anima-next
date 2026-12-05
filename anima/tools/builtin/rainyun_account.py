@@ -1168,8 +1168,17 @@ def consecutive_failures(core: Any, user_id: Any, login_name: str) -> int:
             return 0
         n = 0
         for r in reversed(rows):
-            if isinstance(r, dict) and r.get("ok"):
+            if not isinstance(r, dict):
+                continue
+            if r.get("ok"):
                 break
+            # 🔴 2026-12-05：「按记录已签（未核实）」这类**短路占位**
+            #    不是真失败 —— 它只是「本轮没起浏览器」的记录。
+            #    把它算进连续失败会误触发降级停机（实测 1371704917
+            #    因为几次假失败+占位被停掉，而 API 显示其实签上了）。
+            why = str(r.get("r") or "")
+            if "按记录" in why or "未核实" in why:
+                continue
             n += 1
         return n
     except Exception:

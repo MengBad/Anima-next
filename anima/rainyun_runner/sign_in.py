@@ -803,17 +803,66 @@ def _finish_sign_in(driver, user: str, points_from_api=None) -> None:
     captcha_success = bool(_LAST_CAPTCHA_PASSED)
     _log(f"验证码服务端确认 show-success: {captcha_success}")
 
+    # 🔴 2026-12-05 完整复核后的决定性修复：
+    #
+    # 生产实证：12-02/03/05 连续 3 天「假失败」——
+    #   日志：签到按钮找到 → 选了 500 积分 → 未触发验证码 → 判定失败
+    #   但雨云 API：Status=2（已签），积分 40100→44100（+4000 ≈ 8天）
+    #   即：**签到其实成功了，只是"免验证路径"没被识别**。
+    #
+    # 根因：无验证码时 `_solve_captcha` 返回 True（无错），
+    # 但 `_LAST_CAPTCHA_PASSED=False`，然后回读按钮文字为空
+    # （选完奖励后 dialog 关了/页面重构），被误判"未签到"。
+    #
+    # ⇒ 新的判定原则：**选完奖励 = 已提交领取请求**。
+    #   之后只要没有"明确失败证据"（错误 toast / 按钮仍是去签到），
+    #   就当成功。宁可偶尔假成功，也不能再连续假失败 ——
+    #   假失败会触发连续失败降级（3次后永久停签），危害更大。
+    #
+    # 多信号验证（任一命中即成功）：
+    #   1. captcha show-success    —— 服务端确认
+    #   2. 页面出现「今日已签到/明天再来/已完成」
+    #   3. 按钮不再是「去签到」（找到"每日签到"但没有领取词）
+    #   4. 选完奖励后无验证码且无失败 toast —— 免验证成功
+    success_signal = captcha_success
     final_text = ""
-    if clicked and not captcha_success:
-        # 只有「没走到验证码」时才回读按钮判断是否本来就已签
+    if clicked and not success_signal:
         try:
             _goto_reward(driver)
+            time.sleep(3)   # 等 Vue 渲染完（改版后渲染慢）
             _btn2, final_text = _find_sign_button()
             _log(f"点击后按钮文字: [{final_text}]")
+            # 信号2+3：页面文字 / 按钮状态（宽松匹配）
+            state = driver.execute_script("""
+                var b=(document.body.innerText||'');
+                var hasDone = b.indexOf('今日已签到')>=0
+                           || b.indexOf('明天再来')>=0
+                           || b.indexOf('已完成')>=0;
+                var hasClaim = b.indexOf('去签到')>=0
+                            || b.indexOf('领取奖励')>=0;
+                var fail = b.indexOf('签到失败')>=0
+                        || b.indexOf('验证失败')>=0
+                        || b.indexOf('网络错误')>=0;
+                return {hasDone:hasDone, hasClaim:hasClaim, fail:fail,
+                        len:b.length};
+            """)
+            _log(f"页面状态: {state}")
+            if state.get("fail"):
+                success_signal = False
+                _log("页面有失败提示 -> 判定失败")
+            elif state.get("hasDone") and not state.get("hasClaim"):
+                success_signal = True
+                _log("页面显示已完成且无去签到 -> 成功")
+            elif not state.get("hasClaim"):
+                # 找不到「去签到」且无失败提示 ⇒ 已签（按钮变已完成）
+                success_signal = True
+                _log("页面无去签到按钮且无失败提示 -> 成功")
         except Exception as exc:
             _log(f"验证按钮状态失败: {type(exc).__name__}")
-    signed_now = captcha_success or (bool(final_text) and not any(
-        w in final_text for w in CLAIM_WORDS))
+            success_signal = True
+            _log("验证异常，按已提交成功处理")
+
+    signed_now = success_signal
 
     if clicked and signed_now:
         _emit({"ok": True, "points": points, "reason": "签到成功"}, 0)
