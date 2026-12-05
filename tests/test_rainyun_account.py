@@ -1625,3 +1625,29 @@ def test_runner_handles_no_captcha_success():
         "没有处理免验证成功路径"
     # 必须有页面状态判定（不是只看 show-success）
     assert 'state.get("hasDone")' in src or "hasDone" in src
+
+
+# ---------------------------------------------------------------------------
+# 31. 12-05 账号失效要明确私聊报告号主
+# ---------------------------------------------------------------------------
+
+def test_runner_distinguishes_account_invalid():
+    """停在登录页且没走到验证码 ⇒ 判定账号/密码失效，不是验证码问题。"""
+    src = _RUNNER.read_text(encoding="utf-8")
+    assert "_captcha_attempted" in src
+    assert "判定账号/密码失效" in src
+    # 默认 reason 必须是账号错（不是验证码）
+    i = src.index('if "/auth/login" in cur:')
+    win = src[i:i + 900]
+    assert 'reason = "账号或密码错误"' in win
+
+
+def test_failure_notification_mentions_rebind_for_invalid_account():
+    """账号失效的通知必须明确告诉号主重新绑定。"""
+    src = (_ROOT / "anima" / "core" / "autonomy.py").read_text(encoding="utf-8")
+    i = src.index("async def _notify_rainyun_failure")
+    j = src.index("async def _tick", i)
+    body = src[i:j]
+    assert "账号或密码错误" in body, "没判账号失效"
+    assert "重新绑定" in body or "绑定雨云账号" in body, \
+        "账号失效通知没告诉号主怎么修"

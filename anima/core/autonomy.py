@@ -2001,16 +2001,25 @@ class Heartbeat:
         except Exception:
             return
         items = res.get("items") or []
-        if items:
-            # 🔴 2026-10-29：去掉 `· 项` 符号与「雨云签到失败：」标签头，
-            # 并去掉 email（账号标识不该在 QQ 里回显，user 知道是哪个号）。
-            # 改成一句话 + 自然列举原因。
+        _all_reasons = (items and "；".join(
+            str(it.get("reason", "签到失败")) for it in items[:3])) or \
+            str(res.get("reason", "") or "").strip()
+        # 🔴 2026-12-05：账号失效要**明确告诉号主账号可能过期/密码改了**，
+        # 并给出具体动作（重新绑定），而不是笼统「验证码未通过」——
+        # 生产实证 1371704917 就这样被误导线索整整一周。
+        _account_bad = ("账号或密码错误" in _all_reasons
+                        or "密码" in _all_reasons and "错误" in _all_reasons)
+        if _account_bad:
+            body = ("雨云账号好像失效了喵：登录不上，可能是密码改了或者账号被限制。\n"
+                    "麻烦你重新绑定一下：跟本喵说「绑定雨云账号」+ 新的邮箱和密码。"
+                    "在修好之前本喵先不自动签了，免得白折腾。")
+        elif items:
             _reasons = "；".join(
                 str(it.get("reason", "签到失败")) for it in items[:3])
             body = f"雨云签到没成功喵：{_reasons}"
             body += "\n想再试一次的话，跟本喵说「现在就签到」就行。"
         else:
-            _r = str(res.get("reason", "") or "").strip() or "不知道哪儿出问题了"
+            _r = _all_reasons or "不知道哪儿出问题了"
             body = f"雨云签到没成功喵：{_r}\n稍后想再试就跟本喵说一声。"
         try:
             await self.core.gateway.send(OutboundMsg("private", int(uid), body))

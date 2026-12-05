@@ -135,6 +135,8 @@ WAIT_CAPTCHA = 25
 
 #: 最近一次 _solve_captcha 是否真的通过了验证码（show-success）
 _LAST_CAPTCHA_PASSED = False
+#: 最近一次是否**尝试过**验证码（弹窗出现过）—— 用于区分账号失效 vs 验证码问题
+_captcha_attempted = False
 WAIT_AFTER_LOGIN = 20
 
 
@@ -490,11 +492,14 @@ def _solve_captcha(driver, timeout: float = WAIT_CAPTCHA) -> bool:
 
     global _LAST_CAPTCHA_PASSED
     _LAST_CAPTCHA_PASSED = False
+    global _captcha_attempted
+    _captcha_attempted = False
     fr = _wait_captcha(driver, timeout)
     if fr is None:
         _log("未触发验证码")
         return True
 
+    _captcha_attempted = True
     _log("触发验证码，开始处理")
     driver.switch_to.frame(fr)
     time.sleep(2)
@@ -1001,8 +1006,20 @@ def main() -> None:
             time.sleep(1)
 
         if "/auth/login" in cur:
-            # 还在登录页 ⇒ 失败。区分「密码错」与「验证码没过」
-            reason = "验证码未通过"
+            # 🔴 2026-12-05：还在登录页，必须告诉号主**账号可能失效**，
+            # 而不是笼统的「验证码未通过」。
+            #
+            # 生产实证：1371704917 连续几天日志都是
+            #   [runner] 已点击登录 → 未触发验证码 → URL -> /auth/login
+            # 即压根没走到验证码，就是登录失败（密码错/账号被风控）。
+            # 但 reason 默认写「验证码未通过」，号主被告知验证码问题，
+            # 实际是账号失效——误导了整整一周。
+            #
+            # 判据：
+            #   · toast 里有「密码/用户名」→ 明确密码错
+            #   · 没触发验证码 + 停在登录页 → 账号或密码错误（失效）
+            #   · 走到过验证码（_LAST_CAPTCHA_PASSED 有尝试）→ 才是验证码问题
+            reason = "账号或密码错误"   # 默认：账号失效
             try:
                 toast = driver.execute_script(
                     "var t=[];document.querySelectorAll('*').forEach(function(e){"
@@ -1010,8 +1027,13 @@ def main() -> None:
                     "var s=(e.innerText||'');if(s.trim())t.push(s);}});"
                     "return t.join('|');"
                 )
-                if "密码" in str(toast) or "用户名" in str(toast):
+                if "密码" in str(toast) or "用户名" in str(toast) or "账号" in str(toast):
                     reason = "账号或密码错误"
+                elif _captcha_attempted:
+                    # 真的弹出过验证码且提交了，才是验证码问题
+                    reason = "验证码未通过"
+                else:
+                    _log("停在登录页且没走到验证码 -> 判定账号/密码失效")
             except Exception:
                 pass
             _emit({"ok": False, "reason": reason}, 1)
