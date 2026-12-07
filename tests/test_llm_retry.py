@@ -341,3 +341,44 @@ async def test_llm_auth_failure_does_not_failover():
     assert models == ["primary"]
     await client.close()
     await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_thinking_model_raises_small_budget_on_first_attempt():
+    """主模型 thinking 开销会吃光小 budget（finish=length/content 空）。
+    首次请求就要抬到能出正文的下限，不能每次都白跑一次空补全。"""
+    seen = []
+
+    async def handler(request):
+        payload = await request.json()
+        seen.append(payload["max_tokens"])
+        return aiohttp.web.json_response({"choices": [{"message": {"content": "ok"}}]})
+
+    runner, endpoint = await _server(handler)
+    client = LLMClient(endpoint, "key", retries=0, retry_backoff_sec=0)
+    assert await client.chat(
+        [{"role": "user", "content": "hi"}], max_tokens=128,
+    ) == "ok"
+    assert seen and seen[0] == 1024
+    await client.close()
+    await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_thinking_budget_raise_leaves_large_budget_untouched():
+    """显式大 budget（如出站正文 2048）不该被改动。"""
+    seen = []
+
+    async def handler(request):
+        payload = await request.json()
+        seen.append(payload["max_tokens"])
+        return aiohttp.web.json_response({"choices": [{"message": {"content": "ok"}}]})
+
+    runner, endpoint = await _server(handler)
+    client = LLMClient(endpoint, "key", retries=0, retry_backoff_sec=0)
+    assert await client.chat(
+        [{"role": "user", "content": "hi"}], max_tokens=2048,
+    ) == "ok"
+    assert seen and seen[0] == 2048
+    await client.close()
+    await runner.cleanup()

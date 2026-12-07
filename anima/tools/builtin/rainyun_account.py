@@ -253,6 +253,8 @@ def bind_account(core: Any, user_id: Any, login_name: str, password: str) -> dic
             vault[uid] = entries
             if not _save_vault(core, vault):
                 return {"ok": False, "reason": "凭证保存失败"}
+            # 🔴 2026-12-07：重新绑定 = 号主确认凭证已修好 ⇒ 解除显式暂停。
+            resume_account(core, uid, name)
             return {"ok": True, "reason": "已更新这个账号的密码"}
 
     if len(entries) >= MAX_ACCOUNTS_PER_USER:
@@ -268,6 +270,8 @@ def bind_account(core: Any, user_id: Any, login_name: str, password: str) -> dic
     vault[uid] = entries
     if not _save_vault(core, vault):
         return {"ok": False, "reason": "凭证保存失败"}
+    # 🔴 2026-12-07：新绑定（含先解绑再绑）也解除该账号的显式暂停。
+    resume_account(core, uid, name)
     return {"ok": True, "reason": "绑定成功"}
 
 
@@ -1079,12 +1083,108 @@ HISTORY_KEEP_DAYS = 90
 #: 连续失败多少次后停掉自动签到（提示用户重新绑定）
 MAX_CONSECUTIVE_FAILURES = 3
 
+#: 🔴 2026-12-07：**显式暂停**状态文件。为什么不能只靠 `consecutive_failures`：
+#: 该计数会随历史裁剪 / 排除暂时性故障（"页面加载超时"等）而**下降**，
+#: 一旦从 3 掉到 1，`should_auto_sign` 就放行 —— 但账号其实依旧失效，
+#: 号主没重新绑定。生产实证：1371704917 因排除"页面加载超时"从 3→1，
+#: 差点第二天白跑一次浏览器并再发一次失败通知。
+#: ⇒ 达到失败阈值时写一条**粘性暂停标记**，只有号主重新绑定才清除。
+#: 结构：`{"<uid>": ["<login>", ...]}`
+PAUSED_FILE = "rainyun_paused.json"
+
 
 def _history_path(core: Any) -> Optional[str]:
     p = getattr(getattr(core, "persistence", None), "data_dir", None)
     if not p:
         return None
     return os.path.join(str(p), HISTORY_FILE)
+
+
+def _paused_path(core: Any) -> Optional[str]:
+    p = getattr(getattr(core, "persistence", None), "data_dir", None)
+    if not p:
+        return None
+    return os.path.join(str(p), PAUSED_FILE)
+
+
+def _load_paused(core: Any) -> dict:
+    path = _paused_path(core)
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_paused(core: Any, data: dict) -> bool:
+    path = _paused_path(core)
+    if not path:
+        return False
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        logger.debug("[雨云] 暂停状态写入失败（已隔离）", exc_info=True)
+        return False
+
+
+def pause_account(core: Any, user_id: Any, login_name: str,
+                  reason: str = "") -> bool:
+    """把账号标记为**显式暂停**（账号失效 / 连续失败达阈值），直到号主重新绑定。"""
+    uid = str(user_id or "").strip()
+    name = str(login_name or "").strip().lower()
+    if not uid or not name:
+        return False
+    data = _load_paused(core)
+    rows = data.get(uid) or []
+    if not isinstance(rows, list):
+        rows = []
+    if name not in [str(x).lower() for x in rows]:
+        rows.append(name)
+    data[uid] = rows
+    if _save_paused(core, data):
+        logger.warning("[雨云] 账号 %s/%s 已显式暂停自动签到：%s",
+                       uid, name, reason or "连续失败")
+        return True
+    return False
+
+
+def resume_account(core: Any, user_id: Any, login_name: str = "") -> bool:
+    """解除暂停。**重新绑定会调用它**；不给 login_name 则解除该用户全部。"""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return False
+    data = _load_paused(core)
+    if uid not in data:
+        return True
+    if not login_name:
+        data.pop(uid, None)
+    else:
+        name = str(login_name).strip().lower()
+        data[uid] = [x for x in (data.get(uid) or [])
+                     if str(x).lower() != name]
+        if not data[uid]:
+            data.pop(uid, None)
+    return _save_paused(core, data)
+
+
+def is_paused(core: Any, user_id: Any, login_name: str) -> bool:
+    uid = str(user_id or "").strip()
+    name = str(login_name or "").strip().lower()
+    if not uid or not name:
+        return False
+    rows = (_load_paused(core).get(uid) or [])
+    return name in [str(x).lower() for x in rows]
 
 
 def record_result(core: Any, user_id: Any, login_name: str,
@@ -1199,11 +1299,20 @@ def should_auto_sign(core: Any, user_id: Any, login_name: str) -> tuple[bool, st
     每天白跑一次浏览器（1.2G 内存 + 80 秒）毫无意义，
     还会持续给用户发失败通知。⇒ 连续失败 N 次就停，提示重新绑定。
     """
+    # 🔴 2026-12-07：先查**粘性暂停标记**——它不随历史裁剪 / 排除暂时性
+    # 故障而下降。账号失效后号主没重新绑定就一直停，绝不"降到 1 就白跑"。
+    name = str(login_name or "").strip()
+    if is_paused(core, user_id, name):
+        return (False,
+                "账号此前已确认失效，已暂停自动签到。"
+                "请重新绑定（说「绑定雨云账号」+ 新邮箱密码）再试")
     n = consecutive_failures(core, user_id, login_name)
     if n >= MAX_CONSECUTIVE_FAILURES:
+        # 粘性记录：一旦达阈值就写标记，防止后续历史变化把计数降下来重新放行。
+        pause_account(core, user_id, name, f"连续失败 {n} 次")
         return (False,
                 f"已连续失败 {n} 次，暂停自动签到。"
-                f"请重新绑定（解绑后重新绑一次）再试")
+                f"请重新绑定（说「绑定雨云账号」+ 新邮箱密码）再试")
     return (True, "")
 
 

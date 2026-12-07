@@ -675,7 +675,7 @@ class LLMClient:
                 {"type": "text", "text": "请转写这段语音。"},
                 {"type": "input_audio", "input_audio": {"data": encoded, "format": fmt}},
             ]},
-        ], temperature=0.0, max_tokens=512, model=model,
+        ], temperature=0.0, max_tokens=1536, model=model,
            module="audio", operation="transcription")
 
     async def _request(
@@ -1001,7 +1001,25 @@ class LLMClient:
         else:
             self.last_effective_payload_bytes = est
         requested_model = str(payload.get("model") or self.model)
-        candidates = [requested_model, *[item for item in self.fallback_models if item != requested_model]]
+        # 🔴 2026-12-07：thinking 模型（anima-main=gemini-4-hydrogen）有约
+        # 250-380 token 的**固定思考开销**。实测（cpa 网关真实请求）：
+        #   max_tokens 60/128/256 → content 全空、finish=length、
+        #   completion_tokens 全部被 reasoning 吃光；
+        #   max_tokens 512 → content='沙发橘猫'（reasoning 380 + 正文 4）；
+        #   danger 512→reasoning157、1024→68；贴纸 2048→690（最大观测）。
+        # 生产近2h 40 次 EMPTY_DIAG 全是 position=0 的小 budget helper
+        # （sticker_label=128 / danger=60 / capabilities=600 ...），
+        # 每次都要靠 position=1 提额到 4096 才出正文 —— 白跑一次空调用。
+        # ⇒ 主模型首次请求就把 max_tokens 抬到能容下思考的下限，
+        #    helper 一次出正文；出站正文若本来额度就够则不受影响。
+        # 只对**主模型首次候选**生效，fallback 模型和显式大 budget 不碰。
+        _THINKING_MIN_BUDGET = 1024
+        _orig_max_tokens = payload.get("max_tokens")
+        if (isinstance(_orig_max_tokens, int)
+                and 0 < _orig_max_tokens < _THINKING_MIN_BUDGET):
+            payload["max_tokens"] = _THINKING_MIN_BUDGET
+        candidates = [requested_model,
+                      *[item for item in self.fallback_models if item != requested_model]]
         data: dict | None = None
         for position, candidate in enumerate(candidates):
             if (self._outbound_deadline is not None
@@ -1207,6 +1225,22 @@ class LLMClient:
                             # 延迟（retries × (调用 + 退避)）；直接判本次候选失败，交给
                             # `_post` 换下一个候选模型——成本上界 = +1 次调用/候选。
                             self._empty_completion = True
+                            # 2026-12-03 诊断：空补全时打印 usage 与 finish_reason。
+                            # gemini-4-hydrogen 是 thinking 模型，reasoning 会吃光小
+                            # max_tokens ⇒ finish=length、content 空。保留此日志用于
+                            # 验证「首次提额」是否真的消灭了空补全（部署后应为 0 次）。
+                            try:
+                                _ch = (data.get("choices") or [{}])[0]
+                                _u = data.get("usage") or {}
+                                logger.warning(
+                                    "EMPTY_DIAG model=%s max_tokens=%s module=%s finish=%s usage=%s",
+                                    payload.get("model"), payload.get("max_tokens"),
+                                    current_call_info().module,
+                                    _ch.get("finish_reason"),
+                                    {k: _u.get(k) for k in ("completion_tokens", "total_tokens")},
+                                )
+                            except Exception:
+                                pass
                             self.empty_completion_count += 1
                             if current_call_info().outbound:
                                 self.outbound_empty_completion_count += 1
@@ -1225,6 +1259,11 @@ class LLMClient:
                     body = await response.text()
                     self._set_error(f"http_{response.status}:{body[:160]}")
                     retryable = response.status in {408, 409, 425, 429, 500, 502, 503, 504}
+                    # 2026-12-03：Stravia 上游偶发 400/402 upstream_error 是瞬时抖动
+                    # （vendor 侧临时拒绝），实测重试即成功。这类不是参数错误，
+                    # 不能当"不可重试"直接放弃——否则主模型短暂抖动时整轮丢失。
+                    if response.status in {400, 402} and "upstream_error" in body:
+                        retryable = True
                     # 429: skip same-model retry, fail over to next candidate.
                     if response.status == 429:
                         self._skip_retry = True

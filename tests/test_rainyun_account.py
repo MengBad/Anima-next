@@ -1675,3 +1675,46 @@ def test_runner_distinguishes_get_timeout():
     win = src[i:i + 1600]
     assert 'reason = "网络超时"' in win, "未区分网络超时"
     assert "登录页 get 超时" in win
+
+
+# ---------------------------------------------------------------------------
+# 33. 12-07 显式暂停：账号失效后不因历史裁剪/排除暂时性故障而偷偷放行
+# ---------------------------------------------------------------------------
+def test_pause_is_sticky_until_rebind(core):
+    """显式暂停是粘性的：连续失败降到 0 也不放行，重新绑定才解除。"""
+    # 同日多次 record_result 只保留最后一条 ⇒ 手动构造多天连续失败
+    import json as _json
+    path = os.path.join(core.persistence.data_dir, R.HISTORY_FILE)
+    rows = [{"d": f"2026-12-{1 + i:02d}", "ok": False, "r": "验证码未通过"}
+            for i in range(R.MAX_CONSECUTIVE_FAILURES)]
+    pathlib.Path(path).write_text(
+        _json.dumps({"137": {"owner@example.com": rows}}), encoding="utf-8")
+
+    go, why = R.should_auto_sign(core, "137", "owner@example.com")
+    assert not go and "重新绑定" in why
+    assert R.is_paused(core, "137", "owner@example.com")
+
+    # 历史改成"暂时性故障"（计数降到 0）—— 粘性暂停仍不能放行
+    rows = [{"d": f"2026-12-{1 + i:02d}", "ok": False, "r": "页面加载超时"}
+            for i in range(R.MAX_CONSECUTIVE_FAILURES)]
+    pathlib.Path(path).write_text(
+        _json.dumps({"137": {"owner@example.com": rows}}), encoding="utf-8")
+    go, why = R.should_auto_sign(core, "137", "owner@example.com")
+    assert not go and "重新绑定" in why
+    assert R.consecutive_failures(core, "137", "owner@example.com") == 0
+
+    # 号主重新绑定（同账号）→ 解除暂停
+    assert R.bind_account(core, "137", "owner@example.com", "newpass123")["ok"]
+    assert not R.is_paused(core, "137", "owner@example.com")
+    go, _ = R.should_auto_sign(core, "137", "owner@example.com")
+    assert go
+
+
+def test_manual_pause_blocks_and_unbind_all_clears(core):
+    """显式 pause_account 立即生效；解绑全部也会清掉暂停。"""
+    assert R.pause_account(core, "999", "u@example.com", "号主报告账号失效")
+    assert R.is_paused(core, "999", "u@example.com")
+    assert not R.should_auto_sign(core, "999", "u@example.com")[0]
+    assert R.resume_account(core, "999")  # 解除该用户全部
+    assert not R.is_paused(core, "999", "u@example.com")
+    assert R.should_auto_sign(core, "999", "u@example.com")[0]
