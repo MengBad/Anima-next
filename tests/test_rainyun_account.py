@@ -1638,7 +1638,7 @@ def test_runner_distinguishes_account_invalid():
     assert "判定账号/密码失效" in src
     # 默认 reason 必须是账号错（不是验证码）
     i = src.index('if "/auth/login" in cur:')
-    win = src[i:i + 900]
+    win = src[i:i + 2200]
     assert 'reason = "账号或密码错误"' in win
 
 
@@ -1651,3 +1651,27 @@ def test_failure_notification_mentions_rebind_for_invalid_account():
     assert "账号或密码错误" in body, "没判账号失效"
     assert "重新绑定" in body or "绑定雨云账号" in body, \
         "账号失效通知没告诉号主怎么修"
+
+
+# ---------------------------------------------------------------------------
+# 32. 12-07 get 超时误判账号失效
+# ---------------------------------------------------------------------------
+
+def test_get_timeout_not_counted_as_failure():
+    """网络超时/页面加载超时不算真失败，不触发降级停机。"""
+    src = (_ROOT / "anima" / "tools" / "builtin" / "rainyun_account.py").read_text(encoding="utf-8")
+    i = src.index("def consecutive_failures")
+    j = src.index("def should_auto_sign", i)
+    body = src[i:j]
+    assert "网络超时" in body, "网络超时未排除在连续失败外"
+    assert "页面加载超时" in body, "页面加载超时未排除"
+
+
+def test_runner_distinguishes_get_timeout():
+    """get 超时 + 无 toast ⇒ 网络超时，不是账号失效。"""
+    src = _RUNNER.read_text(encoding="utf-8")
+    assert "_LAST_GET_TIMED_OUT" in src
+    i = src.index('if "/auth/login" in cur:')
+    win = src[i:i + 1600]
+    assert 'reason = "网络超时"' in win, "未区分网络超时"
+    assert "登录页 get 超时" in win

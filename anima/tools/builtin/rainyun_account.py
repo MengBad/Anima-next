@@ -1177,7 +1177,12 @@ def consecutive_failures(core: Any, user_id: Any, login_name: str) -> int:
             #    把它算进连续失败会误触发降级停机（实测 1371704917
             #    因为几次假失败+占位被停掉，而 API 显示其实签上了）。
             why = str(r.get("r") or "")
-            if "按记录" in why or "未核实" in why:
+            # 🔴 2026-12-07：「网络超时」是暂时性故障（外部资源慢/网络抖动），
+            #    不是账号失效。生产实证：用户 1562290139 密码没变、
+            #    当天实际签到成功（积分+1000），却因 get 超时被误判为
+            #    「账号或密码错误」——若计入连续失败会误触发降级停机。
+            if ("按记录" in why or "未核实" in why
+                    or "网络超时" in why or "页面加载超时" in why):
                 continue
             n += 1
         return n

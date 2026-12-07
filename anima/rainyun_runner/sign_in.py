@@ -173,6 +173,10 @@ def _emit(payload: dict, code: int = 0) -> None:
 # 浏览器
 # ---------------------------------------------------------------------------
 
+#: 最近一次 _safe_get 是否超时（用于区分「网络慢」与「账号失效」）
+_LAST_GET_TIMED_OUT = False
+
+
 def _safe_get(driver, url: str, what: str = "") -> bool:
     """`driver.get` 的容错包装（2026-11-29 新增）。
 
@@ -190,10 +194,13 @@ def _safe_get(driver, url: str, what: str = "") -> bool:
     ⇒ 超时后**不视为失败**，交给调用方后续的元素等待去判定。
     返回 True 表示「无异常」，False 表示「超时但继续」。
     """
+    global _LAST_GET_TIMED_OUT
+    _LAST_GET_TIMED_OUT = False
     try:
         driver.get(url)
         return True
     except Exception as exc:
+        _LAST_GET_TIMED_OUT = True
         _log(f"get 超时/失败（继续，交给后续元素等待）: {type(exc).__name__} {what}")
         return False
 
@@ -1019,7 +1026,16 @@ def main() -> None:
             #   · toast 里有「密码/用户名」→ 明确密码错
             #   · 没触发验证码 + 停在登录页 → 账号或密码错误（失效）
             #   · 走到过验证码（_LAST_CAPTCHA_PASSED 有尝试）→ 才是验证码问题
-            reason = "账号或密码错误"   # 默认：账号失效
+            # 🔴 2026-12-07 修正：登录页 get 超时 + 无 toast + 没弹验证码
+            # ⇒ 判为「网络超时」而非账号失效。生产实证：用户 1562290139
+            # 密码没变、当天实际签到成功（积分+1000、Status=2），却被
+            # 12-05 的「区分账号失效」逻辑误判为账号失效并私聊误报。
+            # 判据优先级：
+            #   ① toast 有「密码/用户名/账号」⇒ 真密码错
+            #   ② 走过验证码没过 ⇒ 验证码问题
+            #   ③ get 超时 + 无 toast ⇒ 网络超时（可重试，不算账号失效）
+            #   ④ 其余 ⇒ 账号失效
+            reason = "账号或密码错误"
             try:
                 toast = driver.execute_script(
                     "var t=[];document.querySelectorAll('*').forEach(function(e){"
@@ -1030,8 +1046,10 @@ def main() -> None:
                 if "密码" in str(toast) or "用户名" in str(toast) or "账号" in str(toast):
                     reason = "账号或密码错误"
                 elif _captcha_attempted:
-                    # 真的弹出过验证码且提交了，才是验证码问题
                     reason = "验证码未通过"
+                elif _LAST_GET_TIMED_OUT:
+                    reason = "网络超时"
+                    _log("登录页 get 超时 + 无错误提示 -> 判定网络超时（非账号失效）")
                 else:
                     _log("停在登录页且没走到验证码 -> 判定账号/密码失效")
             except Exception:
