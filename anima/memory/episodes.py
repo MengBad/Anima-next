@@ -35,6 +35,17 @@ _THREAT_ROLEPLAY_RE = re.compile(
 )
 
 
+#: open 承诺的"仍算活着"窗口（秒）。
+#: 2026-12-08 深查：承诺跟进议程在 `due_at + 12h`（= 创建后 18h）就会
+#: `_prune_expired()` 转 expired，但 `resolve()` 全代码库零调用 ⇒ commitment
+#: 永远停在 `open`，`context()` 每轮把它们的原文注入 prompt（生产 19 条全 open，
+#: 最老 75 天，主人私聊 9 条都是 40 天前的聊天话术）⇒ bot 一直觉得"欠着事"。
+#: 议程都过期了，对应的约定不该继续占人格上下文。取 24h（比议程的 18h 宽松，
+#: 避免误伤真实短期约定），超期的 open 项不再注入；**存储与统计不动**，
+#: 只是不再喂给 LLM，人工仍可在 commitments.json 里看到全量历史。
+_COMMITMENT_CONTEXT_TTL_SEC = 24 * 3600
+
+
 @dataclass
 class Episode:
     scope: str
@@ -189,8 +200,22 @@ class EpisodicMemory:
                 return True
         return False
 
+    @staticmethod
+    def _commitment_still_live(item: "Commitment", now: float) -> bool:
+        """open 承诺是否仍在"活着"窗口内（未超期才注入上下文/供跟进）。
+
+        判据用 `due_at`（承诺时设为 +6h）而非 `created_at`，与议程过期口径一致；
+        没有 due_at 的旧数据回退 created_at。超期项不删除、不改 status，只是不再
+        被当作"当前欠着的事"。
+        """
+        if item.status != "open":
+            return False
+        anchor = item.due_at or item.created_at
+        return (now - anchor) <= _COMMITMENT_CONTEXT_TTL_SEC
+
     def open_commitments(self, *, limit: int = 20) -> list[Commitment]:
-        items = [item for item in self.commitments if item.status == "open"]
+        now = time.time()
+        items = [item for item in self.commitments if self._commitment_still_live(item, now)]
         items.sort(key=lambda item: item.due_at or item.created_at)
         return items[:max(1, min(int(limit), 100))]
 
@@ -211,7 +236,12 @@ class EpisodicMemory:
     def context(self, detail_type: str, group_id: int | None, user_id: int, limit: int = 3) -> str:
         scope = self.scope_for(detail_type, group_id, user_id)
         episodes = [item for item in self.episodes if item.scope == scope and item.user_id == int(user_id)][-limit:]
-        commitments = [item for item in self.commitments if item.scope == scope and item.user_id == int(user_id) and item.status == "open"][-3:]
+        now = time.time()
+        commitments = [
+            item for item in self.commitments
+            if item.scope == scope and item.user_id == int(user_id)
+            and self._commitment_still_live(item, now)
+        ][-3:]
         if not episodes and not commitments:
             return ""
         lines = ["## 正在延续的经历（仅作自然回应依据，不要逐条复述）"]
