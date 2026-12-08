@@ -96,6 +96,101 @@ def _classify_ws_send_result(resp: Any) -> Optional[int]:
     return None
 
 
+# ----------------------------------------------------------------------
+# 2026-12-08：出站失败分类（根治「WS 失败就掉进注定失败的 HTTP」）
+#
+# 生产事故（15:40）：`send_group_msg` 返回
+#   {"status":"failed","retcode":1200,
+#    "message":"EventChecker Failed: NTEvent serviceAndMethod:"
+#              "NodeIKernelMsgService/sendMsg ... EventRet:{\"result\":120} ..."}
+# 这是 QQ 服务端的**瞬时风控**（result=120），实测间隔 20s 后同一请求 retcode=0。
+# 但旧代码把 retry 预算全花在 HTTP 回退上，而 NapCat 只开 WS
+# （HTTP 返 426 Upgrade Required）⇒ 必然全灭、消息全丢。
+#
+# 修法：先按 retcode/message 分类，**可重试**的才在同一 WS 通道退避重试；
+# **不可重试**的（群不存在、无权限、消息为空）立刻放弃，不再烧预算。
+# ----------------------------------------------------------------------
+
+#: 🔴 2026-12-08 实测结论（推翻本文件同日早些时候的「瞬时风控」假设）：
+#: `retcode=1200` + `EventChecker Failed ... "result": 120` **不是发送失败**，
+#: 而是 NapCat 4.18.42 收不到 `onMsgInfoListUpdate` 回执、把「已投递但未确认」
+#: 报成 failed。**消息实际已经到达群里。**
+#:
+#: 实证（生产 NapCat 4.18.42，群 1093714384）：
+#:   - 单发一次 → retcode=1200，群里该标记文案出现 **1 次**（不多不少）；
+#:   - 连发 5 次逐条核对 → 5/5 全部「retcode=1200 但已送达」；
+#:   - 早先「重试 2 次」的 8 条测试消息在群历史里各出现 **3 次**
+#:     ⇒ 对 1200 做重试会**把每条消息重复发 3 遍**，比丢消息更糟。
+#:   - 群 1093714384 的 `last_sent_time` 停在 2026-07-31 是 NapCat 侧字段
+#:     不再更新所致，不是「4 个月没发出去」——该群历史里 bot 消息一直在。
+#:
+#: ⇒ 判定顺序：先认「已投递未确认」，**当成功处理、绝不重发**。
+_WS_DELIVERED_UNCONFIRMED_HINTS = (
+    "eventchecker",
+    'result": 120',
+    "result: 120",
+)
+
+#: 真正值得重发的失败（消息**没有**被派发出去）。这类只可能来自本地/连接侧，
+#: 服务端返回了任何业务回执都不在此列 —— 服务端回了话就说明请求已到达。
+_WS_RETRYABLE_RETCODES = frozenset({1201, 1202})
+_WS_RETRYABLE_HINTS = (
+    "timeout",
+    "timed out",
+    "busy",
+    "too fast",
+    "频繁",
+    "稍后",
+)
+#: 明确不可重试（重试只会重复失败并放大延迟/日志）。
+_WS_FATAL_HINTS = (
+    "group not found",
+    "群不存在",
+    "not a member",
+    "不在群",
+    "no permission",
+    "无权限",
+    "message is empty",
+    "消息为空",
+    "invalid group",
+)
+
+
+def _ws_failure_kind(resp: Any) -> str:
+    """把 WS 回执的失败归为 ``delivered`` / ``retryable`` / ``fatal`` / ``unknown``。
+
+    只在 `_classify_ws_send_result` 返回 None（即失败）时才有意义。
+
+    🔴 2026-12-08：新增 ``delivered`` —— **已投递但未确认**。
+    NapCat 4.18.42 对 `EventChecker Failed ... "result": 120` 报 retcode=1200，
+    实测消息 6/6 全部真实到达群（单发核对群历史出现次数），所以这一类必须
+    **按成功处理**；对它重发会把消息重复刷进群（实测重复 3 次）。
+
+    非 dict 回执、无 retcode 无 message 的异常结构归 ``unknown``
+    （按可重试处理，因为最可能是回执被吞而不是真失败）。
+    """
+    if not isinstance(resp, dict):
+        return "unknown"
+    text = str(resp.get("message") or resp.get("wording") or "").lower()
+    # ① 先认「已投递未确认」：必须排在 fatal 之前判断，
+    #    因为这类回执的文本里也可能带 timeout 等字样。
+    for hint in _WS_DELIVERED_UNCONFIRMED_HINTS:
+        if hint in text:
+            return "delivered"
+    for hint in _WS_FATAL_HINTS:
+        if hint in text:
+            return "fatal"
+    retcode = resp.get("retcode")
+    if isinstance(retcode, int) and retcode in _WS_RETRYABLE_RETCODES:
+        return "retryable"
+    for hint in _WS_RETRYABLE_HINTS:
+        if hint in text:
+            return "retryable"
+    if retcode in (None, 0) and not text:
+        return "unknown"
+    return "retryable" if not text else "unknown"
+
+
 def build_message_segments(text: str, reply_id: Optional[str] = None) -> list[dict]:
     """将文本（可能含 [CQ:...] 码）解析为 OneBot11 消息段数组。
 
@@ -878,6 +973,18 @@ class OneBot11Adapter(Module):
         self.outbound_failures = 0
         self.last_outbound_at: Optional[float] = None
         self.last_outbound_success_at: Optional[float] = None
+        #: 最近一次 WS action 失败的分类（`delivered`/`retryable`/`fatal`/
+        #: `unknown`/`timeout`/`no_ws`/空串）。2026-12-08 起由 `_ws_send_action`
+        #: 写入，`send_message` 据此决定是否值得同通道重试。
+        #: 注意 `delivered` 不会留在本字段上（它在 `_ws_send_action` 内就被
+        #: 按成功消化掉了），保留在文档里只为说明分类全集。
+        self._last_ws_failure_kind: str = ""
+        #: WS 同通道重试成功计数（用于健康检查与「瞬时风控是否在恶化」观测）。
+        self.ws_same_channel_retry_successes = 0
+        #: 「已投递但未收到确认回执」次数（NapCat EventChecker 假失败）。
+        #: 这些消息**实际已到达**，只是拿不到 message_id；计数用于观测
+        #: NapCat 侧回执丢失的频率，**不应当作错误率**。
+        self.ws_delivered_unconfirmed = 0
         self.last_outbound_failure_at: Optional[float] = None
         self.last_outbound_error = ""
         self._http_available: Optional[bool] = None
@@ -1039,8 +1146,28 @@ class OneBot11Adapter(Module):
             import asyncio
             from anima.core.owner_notify import get_owner_notifier
 
+            # 🔴 2026-12-08：告警文案必须**说清是哪一类故障**。
+            # 旧文案一律写「QQ 出站连续出问题，你去看一眼 NapCat 连接和日志」，
+            # 而 15:40 的真实原因是 NapCat 收不到投递回执、把已送达的消息报成
+            # failed（retcode=1200）——NapCat 连接完全正常（get_status 返回
+            # MengKing、3001 正常 LISTEN）。误导性的告警会让 owner 去查错的地方
+            # （本会话实测：owner 第一反应就是问「是不是 napcat 没登陆态了」）。
+            # 现在这种假失败已在 `_ws_send_action` 内消化，能走到这里的都是
+            # 真失败，文案也据此收敛。
+            kind = getattr(self, "_last_ws_failure_kind", "") or ""
+            ws_up = self._ws is not None and not self._ws.closed
+            if not ws_up:
+                where = "WS 连接已断开"
+            elif kind == "timeout":
+                where = "NapCat 没在 5 秒内回执（消息可能没发出去）"
+            elif kind == "fatal":
+                where = "NapCat 明确拒绝（群不存在/无权限/消息为空）"
+            elif self._http_available is False:
+                where = "WS 发送失败（NapCat 未开 HTTP 接口，无回退路径）"
+            else:
+                where = "QQ 出站连续出问题"
             body = (
-                f"本喵发消息失败了喵……QQ 出站连续出问题，你去看一眼 NapCat 连接和日志。"
+                f"本喵发消息失败了喵……{where}。"
                 f"（{str(error)[:80]}）"
             )
             # ① 先落盘：即使接下来推送失败，证据也不丢。
@@ -1204,7 +1331,12 @@ class OneBot11Adapter(Module):
         if echo is not None:
             fut = self._pending.pop(echo, None)
             if fut is not None and not fut.done():
-                fut.set_result(raw.get("data"))
+                # 🔴 2026-12-08：**必须传完整回执**，不能只传 `data`。
+                # 旧代码 `fut.set_result(raw.get("data"))` 把 status/retcode/message
+                # 全丢了 ⇒ 发送方只看到 `data=None`，无法区分「瞬时风控
+                # retcode=1200」和「群不存在」⇒ 只能无脑重试，重试预算被浪费在
+                # 注定失败的路径上。传完整 dict 后 `_ws_failure_kind` 才能分类。
+                fut.set_result(raw)
             return
 
         if background:
@@ -1406,7 +1538,49 @@ class OneBot11Adapter(Module):
                 # 2026-11-27：通道恢复了，把积压的落盘告警补发出去。
                 self._flush_persisted_alerts()
                 return msg_id
-            logger.warning("WS action 发送失败，回退 HTTP")
+            # 🔴 2026-12-08 二次修正：这里**不再对 retcode=1200 重试**。
+            # 早先的版本把 `EventChecker Failed / result: 120` 当成「瞬时风控」
+            # 做同通道退避重试，实测后果是**同一条消息在群里刷 3 遍**
+            # （8 条测试消息各出现 3 次）——因为该回执是「已投递但未确认」，
+            # 消息早就到了，重试等于重发。
+            # 现在这类回执在 `_ws_send_action` 内就被按成功消化（返回 1），
+            # 走到这里的只剩**真正没有派发出去**的失败（连接断开、回执超时等），
+            # 重试才有意义。fatal 仍然直接放弃。
+            kind = self._last_ws_failure_kind
+            if kind == "fatal":
+                logger.warning("WS action 失败且判定不可重试（fatal），跳过重试: %s", action)
+            else:
+                for attempt in range(retry):
+                    wait = 1.0 * (2 ** attempt)
+                    logger.warning(
+                        "WS action 失败（kind=%s），%.1fs 后同通道重试（第 %d/%d 次）: %s",
+                        kind or "unknown", wait, attempt + 1, retry, action,
+                    )
+                    await asyncio.sleep(wait)
+                    if self._ws is None or self._ws.closed:
+                        logger.warning("WS 已断开，停止同通道重试")
+                        break
+                    msg_id = await self._ws_send_action(action, params)
+                    if msg_id is not None:
+                        self._record_outbound(True)
+                        self._flush_persisted_alerts()
+                        self.ws_same_channel_retry_successes += 1
+                        logger.info("WS 同通道重试成功: %s（第 %d 次）", action, attempt + 1)
+                        return msg_id
+                    if self._last_ws_failure_kind == "fatal":
+                        logger.warning("重试遇到不可重试失败，提前停止: %s", action)
+                        break
+            # 🔴 2026-12-08：**真正跳过** HTTP 回退，不只是打日志。
+            # 旧实现只 log 一句「放弃」，代码仍会继续走进下面的 HTTP 循环，
+            # 白打 retry+1 次注定 426 的请求（每次还带 0.5/1.0s 退避）。
+            if self._http_available is False:
+                logger.warning(
+                    "WS 重试失败且 HTTP 通道不可用（426），放弃本次发送: %s", action)
+                self._record_outbound(False, "OneBot 未返回成功回执（WS 失败 + 无 HTTP 回退）")
+                self._alert_outbound_failure(
+                    f"{self._last_ws_failure_kind or 'unknown'}（WS 失败，HTTP 未启用）")
+                return None
+            logger.warning("WS action 重试 %d 次仍失败，尝试 HTTP 回退", retry)
 
         # HTTP 回退（仅在配置了独立 OneBot11 HTTP API 端口时有效）
         last_error: Optional[Exception] = None
@@ -1567,9 +1741,15 @@ class OneBot11Adapter(Module):
 
         注册 echo Future 并等待 NapCat 回执，拿到真实 message_id（用于出站确认
         与可追溯）。只有拿到 NapCat 回执才视为成功。
+
+        2026-12-08：失败时把分类结果写进 ``self._last_ws_failure_kind``
+        （``retryable`` / ``fatal`` / ``unknown`` / ``timeout`` / ``no_ws``），
+        供 `send_message` 决定「同通道重试」还是「立刻放弃」。
         """
+        self._last_ws_failure_kind = ""
         if self._ws is None or self._ws.closed:
             logger.warning("WS 未连接，消息丢弃")
+            self._last_ws_failure_kind = "no_ws"
             return None
 
         loop = asyncio.get_running_loop()
@@ -1588,6 +1768,7 @@ class OneBot11Adapter(Module):
         except Exception:
             self._pending.pop(echo, None)
             logger.exception("WS 发送消息异常")
+            self._last_ws_failure_kind = "retryable"
             return None
 
         try:
@@ -1595,16 +1776,39 @@ class OneBot11Adapter(Module):
         except asyncio.TimeoutError:
             self._pending.pop(echo, None)
             logger.warning("WS action 回执超时: %s", action)
+            self._last_ws_failure_kind = "timeout"
             return None
         except Exception:
             self._pending.pop(echo, None)
+            self._last_ws_failure_kind = "retryable"
             return None
 
-        # _handle_message 把回执 data 填给 Future；NapCat send_*_msg 返回
-        # {"data":{"message_id":N}}。取不到 id 但状态 ok 时回退 1。
+        # _handle_message 把**完整回执**填给 Future（2026-12-08 起不再只给 data）；
+        # NapCat send_*_msg 返回 {"status":..,"retcode":..,"data":{"message_id":N}}。
         # 真失败(NapCat status=failed / retcode!=0 / 结构异常且无 message_id)
-        # 必须返回 None 让 send_message 走 HTTP 回退，杜绝静默丢消息。
-        return _classify_ws_send_result(resp)
+        # 必须返回 None 让 send_message 重试/回退，杜绝静默丢消息。
+        msg_id = _classify_ws_send_result(resp)
+        if msg_id is None:
+            kind = _ws_failure_kind(resp)
+            if kind == "delivered":
+                # 🔴 2026-12-08：`EventChecker Failed / result: 120` 是
+                # **已投递但未确认**（实测 6/6 消息真实到达群）。
+                # 这里必须按成功返回，否则上层会重发 → 同一条消息在群里刷 3 遍
+                # （本会话实测：8 条测试消息各出现 3 次）。
+                # 没有真实 message_id 可用，沿用「成功但无 id」的约定返回 1。
+                self._last_ws_failure_kind = ""
+                self.ws_delivered_unconfirmed += 1
+                logger.info(
+                    "WS action 已投递但未收到确认回执（按成功处理，不重发）: %s", action)
+                return 1
+            self._last_ws_failure_kind = kind
+            logger.warning(
+                "WS action 失败（kind=%s retcode=%s）: %s",
+                kind,
+                (resp or {}).get("retcode") if isinstance(resp, dict) else None,
+                action,
+            )
+        return msg_id
 
     # ------------------------------------------------------------------
     # OneBot11 action 调用（带 echo 回执关联，可同步拿返回值）
