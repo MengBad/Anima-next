@@ -76,8 +76,8 @@ def test_event_checker_1200_is_delivered_not_failure():
     assert _ws_failure_kind(EVENT_CHECKER_FAILED) == "delivered"
 
 
-def test_delivered_is_checked_before_fatal():
-    """这类回执文本里可能带 timeout 等字样，必须先认 delivered 再判其它。"""
+def test_delivered_is_checked_before_retryable_timeout():
+    """这类回执文本里可能带 timeout 等字样，必须先认 delivered 再判 timeout。"""
     mixed = {
         "status": "failed",
         "retcode": 1200,
@@ -85,6 +85,21 @@ def test_delivered_is_checked_before_fatal():
                    'EventRet:{"result": 120}',
     }
     assert _ws_failure_kind(mixed) == "delivered"
+
+
+def test_eventchecker_wrapper_with_fatal_hint_is_not_swallowed():
+    """🔴 2026-12-08 深查：EventChecker 是通用包装，真失败也可能带它。
+
+    "EventChecker Failed ... no permission" 必须判 fatal，不能吞成 delivered，
+    否则号主以为发出去了、实际根本没到群（静默丢消息）。
+    """
+    for fatal_text in (
+        "EventChecker Failed: ... no permission to send group message",
+        "EventChecker Failed: ... group not found",
+        "EventChecker Failed: ... 消息为空",
+    ):
+        resp = {"status": "failed", "retcode": 1200, "message": fatal_text}
+        assert _ws_failure_kind(resp) == "fatal", fatal_text
 
 
 def test_real_transport_failure_is_retryable():

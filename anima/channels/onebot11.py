@@ -172,14 +172,19 @@ def _ws_failure_kind(resp: Any) -> str:
     if not isinstance(resp, dict):
         return "unknown"
     text = str(resp.get("message") or resp.get("wording") or "").lower()
-    # ① 先认「已投递未确认」：必须排在 fatal 之前判断，
+    # ① 先认**明确的业务拒绝**（fatal）：群不存在 / 无权限 / 消息为空这类是
+    #    NapCat 真的没发出去，即使回执文本里恰好带 EventChecker 包装也不能
+    #    吞成 delivered —— 否则号主会以为发出去了，实际根本没到群。
+    #    2026-12-08 深查发现：EventChecker 是 NapCat 通用监听器错误包装，
+    #    "eventchecker + no permission" 若按 delivered 处理会静默丢消息。
+    for hint in _WS_FATAL_HINTS:
+        if hint in text:
+            return "fatal"
+    # ② 再认「已投递未确认」（delivered）：排在 retryable 之前，
     #    因为这类回执的文本里也可能带 timeout 等字样。
     for hint in _WS_DELIVERED_UNCONFIRMED_HINTS:
         if hint in text:
             return "delivered"
-    for hint in _WS_FATAL_HINTS:
-        if hint in text:
-            return "fatal"
     retcode = resp.get("retcode")
     if isinstance(retcode, int) and retcode in _WS_RETRYABLE_RETCODES:
         return "retryable"
