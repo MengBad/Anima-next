@@ -87,13 +87,84 @@ async def test_empty_completion_does_not_consume_inplace_retries():
     client = LLMClient(endpoint, "key", model="primary",
                        fallback_models=["secondary"], retries=3, retry_backoff_sec=0)
     assert await client.chat([{"role": "user", "content": "hi"}]) == ""
-    assert calls == ["primary", "secondary"], f"每个候选模型只应打一次，实际 {calls}"
+    # 2026-12-08：候选链全空后会在**主模型**上提额重试（生产备用链全挂，
+    # 换候选救不回来）。提额按「每次翻倍」直到 8192 上限（硬保险 8 次）：
+    # 1024→2048→4096→8192 = 3 次提额 ⇒ 2 候选 + 3 = 5 次调用。
+    assert calls == ["primary", "secondary", "primary", "primary", "primary"], \
+        f"候选各打一次后应回主模型逐级提额（1024→2048→4096→8192），实际 {calls}"
     health = client.health()
-    assert health["empty_completion_count"] == 2
+    assert health["empty_completion_count"] == 5, "提额重试的空补全也要计数"
     assert health["retry_count"] == 0, "空补全不应消耗 retry_count"
     assert health["failure_count"] == 1
     assert health["consecutive_failures"] == 1
     assert health["last_error"] == "empty_completion"
+    await client.close()
+    await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_empty_completion_escalation_recovers_on_same_model():
+    """2026-12-08 事故回归：备用链全挂时，提额重试必须能把正文救回来。
+
+    生产证据：anima-main=thinking 模型，reasoning 随提示词规模波动
+    （同一 824-token 提示词连打 8 次 reasoning 264~548；生产 danger/capabilities
+    把 1024 吃满、content 全空、finish=length）。备用链全 404/402/503 ⇒
+    唯一恢复路径是原模型提额。
+    """
+    budgets = []
+
+    async def handler(request):
+        payload = await request.json()
+        budgets.append((payload["model"], payload.get("max_tokens")))
+        # 只有预算抬到 4096 才给正文，模拟 reasoning 吃满小预算
+        if payload.get("max_tokens", 0) >= 4096:
+            return _json(_ok("提额后救回来了", payload["model"]))
+        return _json(_empty(payload["model"]))
+
+    runner, endpoint = await _server(handler)
+    client = LLMClient(endpoint, "key", model="primary",
+                       fallback_models=["secondary"], retries=1, retry_backoff_sec=0)
+    out = await client.chat([{"role": "user", "content": "hi"}], max_tokens=1024)
+    assert out == "提额后救回来了", f"提额重试应救回正文，实际 {out!r}"
+    # 1024 → (候选各一次) → 2048 → 4096
+    assert budgets[0][1] == 1024
+    assert budgets[-1] == ("primary", 4096), f"最后一次应是主模型 4096，实际 {budgets}"
+    health = client.health()
+    assert health["failure_count"] == 0, "提额救回来后不应记最终失败"
+    assert health["consecutive_failures"] == 0
+    await client.close()
+    await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_escalation_still_runs_when_fallback_dies_with_402():
+    """2026-12-08 生产事故精确回归：主模型空补全 → 备用 402 → 仍须提额救回。
+
+    生产实况：`anima-main` 200-空 ⇒ 切 `anima-backup` 得 HTTP 402 upstream_error
+    ⇒ 循环结束时 `self._empty_completion` 已被"逐候选重置"清成 False。
+    若提额循环直接判 `self._empty_completion`，则**永不执行**，用户看到兜底话术。
+    必须用跨候选累积的标志 `_saw_empty_completion`。
+    """
+    budgets = []
+
+    async def handler(request):
+        payload = await request.json()
+        budgets.append((payload["model"], payload.get("max_tokens")))
+        if payload["model"] == "secondary":
+            # 模拟 anima-backup 的 402 upstream_error
+            return aiohttp.web.Response(status=402, text='{"error":{"code":"upstream_error"}}')
+        if payload.get("max_tokens", 0) >= 4096:
+            return _json(_ok("提额救回", payload["model"]))
+        return _json(_empty(payload["model"]))
+
+    runner, endpoint = await _server(handler)
+    client = LLMClient(endpoint, "key", model="primary",
+                       fallback_models=["secondary"], retries=1, retry_backoff_sec=0)
+    out = await client.chat([{"role": "user", "content": "hi"}], max_tokens=1024)
+    assert out == "提额救回", (
+        f"备用链 402 后仍须回主模型提额，实际 {out!r}（调用序列 {budgets}）")
+    assert ("primary", 4096) in budgets, f"必须打出 4096 提额请求，实际 {budgets}"
+    assert client.health()["failure_count"] == 0
     await client.close()
     await runner.cleanup()
 

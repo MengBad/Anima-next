@@ -1001,18 +1001,22 @@ class LLMClient:
         else:
             self.last_effective_payload_bytes = est
         requested_model = str(payload.get("model") or self.model)
-        # 🔴 2026-12-07：thinking 模型（anima-main=gemini-4-hydrogen）有约
-        # 250-380 token 的**固定思考开销**。实测（cpa 网关真实请求）：
-        #   max_tokens 60/128/256 → content 全空、finish=length、
-        #   completion_tokens 全部被 reasoning 吃光；
-        #   max_tokens 512 → content='沙发橘猫'（reasoning 380 + 正文 4）；
-        #   danger 512→reasoning157、1024→68；贴纸 2048→690（最大观测）。
-        # 生产近2h 40 次 EMPTY_DIAG 全是 position=0 的小 budget helper
-        # （sticker_label=128 / danger=60 / capabilities=600 ...），
-        # 每次都要靠 position=1 提额到 4096 才出正文 —— 白跑一次空调用。
-        # ⇒ 主模型首次请求就把 max_tokens 抬到能容下思考的下限，
-        #    helper 一次出正文；出站正文若本来额度就够则不受影响。
-        # 只对**主模型首次候选**生效，fallback 模型和显式大 budget 不碰。
+        # 🔴 2026-12-08：thinking 模型（anima-main=gemini-4-hydrogen）的 reasoning
+        # 会先吃满 max_tokens 再出正文，而 reasoning 量级**随提示词规模剧烈波动**：
+        #   同一 824-token 提示词连打 8 次 → reasoning 264/319/339/429/430/500/523/548；
+        #   生产真实请求里出现过 danger(total_tokens=1468) 与 capabilities(1848)
+        #   把 1024 吃满、content 全空、finish=length。
+        # ⇒ 任何**固定**预算都会被撞穿。教训（2026-12-07 的 floor=1024 就是错的）：
+        #   曾以为「短提示词 reasoning≈380 ⇒ 1024 够」，但 reasoning 与提示词规模
+        #   正相关，长 system（chat 实测 total_tokens 17499）能远超 1024。
+        # 正确做法两条并用：
+        #   ① 首次请求给小预算抬个下限（省掉 helper 必空的一次调用）；
+        #   ② **空补全后在同模型上提额重试**——这是唯一真正的恢复路径。
+        #      2026-12-08 事故：备用链全挂（DeepSeek-V4-Flash-AMD / deepseek-v4.1-flash
+        #      / kimi-k3 全 404 model_not_found；anima-backup 402；
+        #      deepseek-v4.1-flash-1017 503）⇒ 换候选救不回来，只能原模型提额。
+        #      之前 12-03 的 `position==1 提额 4096` 曾被误当「漂移补丁」删除，
+        #      删除后每次空补全直接掉进失效的备用链 ⇒ 用户看到「卡壳」兜底话术。
         _THINKING_MIN_BUDGET = 1024
         _orig_max_tokens = payload.get("max_tokens")
         if (isinstance(_orig_max_tokens, int)
@@ -1020,6 +1024,20 @@ class LLMClient:
             payload["max_tokens"] = _THINKING_MIN_BUDGET
         candidates = [requested_model,
                       *[item for item in self.fallback_models if item != requested_model]]
+        # 空补全后的同模型提额阶梯：每次翻倍，直到 _THINKING_ESCALATE_CAP。
+        # 只在发生过空补全时触发，正常请求一次都不多打。
+        # 2026-12-08 实测校准：64→128→256 三次仍全空（reasoning 逐次吃满），
+        # 说明「翻倍次数」不能硬限 2——一个需要长推理的提示词可能要吃 512+。
+        # 改为按**预算上限**收敛：最多翻到 _THINKING_ESCALATE_CAP，
+        # 次数上界由 log2(CAP/起始) 自然给出（64→8192 是 7 次，足够）。
+        _THINKING_ESCALATE_CAP = 8192
+        _budget_escalations = 0
+        # 硬保险：防止异常情况下无限翻倍（起始预算极小 + 上游一直返空）。
+        _MAX_ESCALATIONS = 8
+        # 🔴 独立标志：`self._empty_completion` 在每个候选开始时被重置（1060 行），
+        # 若直接用它判断，候选链末尾是 402/503 时它已是 False，提额循环永不执行
+        # ⇒ 明明发生过空补全却直接判失败。必须用**跨候选累积**的标志。
+        _saw_empty_completion = False
         data: dict | None = None
         for position, candidate in enumerate(candidates):
             if (self._outbound_deadline is not None
@@ -1084,9 +1102,52 @@ class LLMClient:
             # 模型。`_is_failoverable_status()` 只看 HTTP 码（200 不在可重试集合里），
             # 在这里显式放行，否则 `fallback_models` 永远等不到机会。
             if self._empty_completion:
+                _saw_empty_completion = True
                 continue
             # 鉴权、参数、载荷等非瞬态问题切模型没有意义，也不能无限尝试。
             if not self._is_failoverable_status(self.last_status) and not self._is_model_gone():
+                break
+
+        # 🔴 2026-12-08：候选链全部空补全 ⇒ 备用链不可用（生产实测备用链全挂：
+        # DeepSeek-V4-Flash-AMD / deepseek-v4.1-flash / kimi-k3 全 404；
+        # anima-backup 402；deepseek-v4.1-flash-1017 503）。
+        # 此时换候选救不回来，唯一可靠的恢复路径是**回到主模型、把预算翻倍重试**。
+        # thinking 模型 reasoning 量级随提示词规模剧烈波动（同一 824-token 提示词
+        # 连打 8 次 reasoning 264~548，而生产 danger(1468)/capabilities(1848) 把
+        # 1024 吃满），固定预算必然被撞穿 ⇒ 必须能动态抬。
+        while _saw_empty_completion and _budget_escalations < _MAX_ESCALATIONS:
+            _cur_budget = payload.get("max_tokens")
+            if (not isinstance(_cur_budget, int) or _cur_budget <= 0
+                    or _cur_budget >= _THINKING_ESCALATE_CAP):
+                break
+            if (self._outbound_deadline is not None
+                    and time.perf_counter() >= self._outbound_deadline):
+                self._set_error("turn_budget_exhausted")
+                logger.warning("出站轮次预算耗尽，放弃空补全提额重试")
+                break
+            _new_budget = min(_cur_budget * 2, _THINKING_ESCALATE_CAP)
+            _budget_escalations += 1
+            payload["max_tokens"] = _new_budget
+            payload["model"] = requested_model
+            logger.warning(
+                "候选链全空补全，回主模型提额重试：model=%s %d→%d（第 %d 次，上限 %d）",
+                requested_model, _cur_budget, _new_budget,
+                _budget_escalations, _MAX_ESCALATIONS,
+            )
+            self._empty_completion = False
+            data = await self._try_post(payload, headers)
+            if data is not None:
+                self.consecutive_failures = 0
+                self.circuit_open_until = 0.0
+                await self._record_usage(payload, data, started, retry_start, "ok")
+                return data
+            if not self._empty_completion:
+                # 提额后换成了别的错（402/503/超时…）：继续翻倍预算救不回来，
+                # 只会白烧调用与延迟 ⇒ 立即收敛到失败路径。
+                logger.warning(
+                    "提额重试遇到非空补全错误（%s），停止继续翻倍",
+                    self.last_error or "unknown",
+                )
                 break
 
         self.failure_count += 1

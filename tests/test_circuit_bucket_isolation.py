@@ -129,7 +129,12 @@ async def test_buckets_count_and_open_independently(_endpoint, _client):
     with llm_scope("chat", "chat", outbound=True):
         assert client.consecutive_failures == 2
         assert client.circuit_open_until == 0.0
-    assert len(seen) == 4, f"4 次调用都应真的发出，实际 {len(seen)}"
+    # 2026-12-08：空补全现在会在同模型上逐级提额重试（1024→2048→4096→8192，
+    # 即 3 次提额），因为生产备用链全挂（404/402/503），换候选救不回来。
+    # `_always_empty` 永远返空 ⇒ 每次 chat() 打 4 次请求，4 次调用 = 16 次。
+    # 本测试只关心**桶隔离**（两个桶各计 2 次、都没熔断），调用次数是辅助断言。
+    assert len(seen) == 16, f"每次 chat() 含 3 次提额重试共 4 请求，4×4=16，实际 {len(seen)}"
+    assert len(seen) % 4 == 0
 
 
 @pytest.mark.asyncio
