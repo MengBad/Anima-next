@@ -229,7 +229,7 @@ async def test_contentless_tool_result_injects_no_guidance():
 
 @pytest.mark.asyncio
 async def test_substantive_tool_result_still_adds_footer():
-    """正向对照：**真取到内容**时脚注照旧要加（内容门不能把该响的也掐掉）。"""
+    """2026-12-02 用户要求回复不带来源/日期，故真取到内容时也不追加脚注。"""
     llm = _ScriptedLLM([
         {"content": "", "tool_calls": [_tool_call("search_web", '{"query":"x"}')]},
         {"content": "结论是甲。", "tool_calls": []},
@@ -238,4 +238,4 @@ async def test_substantive_tool_result_still_adds_footer():
     out = await loop.run([{"role": "user", "content": "q"}])
 
     assert out.startswith("结论是甲。")
-    assert _FRESHNESS_FOOTER.split("{date}")[0] in out, "取到内容时脚注不该消失"
+    assert _FRESHNESS_FOOTER.split("{date}")[0] not in out, "按 12-02 要求不应追加时效脚注"

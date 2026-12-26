@@ -335,7 +335,7 @@ class DangerBehaviors:
                 "3. 不要写动作描述\n4. 符合哈基米猫娘人设\n5. 不超过 50 字"
             )
             message = await asyncio.wait_for(
-                llm.chat([{"role": "user", "content": prompt}], temperature=0.8, max_tokens=120),
+                llm.chat([{"role": "user", "content": prompt}], temperature=0.8, max_tokens=1536),
                 timeout=15.0,
             )
             if not message:
@@ -576,7 +576,7 @@ class DangerBehaviors:
         )
         try:
             raw = await asyncio.wait_for(
-                llm.chat([{"role": "user", "content": prompt}], temperature=0.8, max_tokens=120),
+                llm.chat([{"role": "user", "content": prompt}], temperature=0.8, max_tokens=1536),
                 timeout=20.0,
             )
             if not raw:
@@ -617,7 +617,7 @@ class DangerBehaviors:
                 f"最近的内心：{notes}"
             )
             result = await asyncio.wait_for(
-                llm.chat([{"role": "user", "content": prompt}], temperature=0.6, max_tokens=120),
+                llm.chat([{"role": "user", "content": prompt}], temperature=0.6, max_tokens=1536),
                 timeout=10.0,
             )
             if not result:
@@ -674,7 +674,7 @@ class DangerBehaviors:
                 "如果不需要改动，只输出 TYPE: 无需突变"
             )
             raw = await asyncio.wait_for(
-                llm.chat([{"role": "user", "content": prompt}], temperature=0.5, max_tokens=1200),
+                llm.chat([{"role": "user", "content": prompt}], temperature=0.5, max_tokens=1536),
                 timeout=35.0,
             )
             if not raw or "无需突变" in raw:

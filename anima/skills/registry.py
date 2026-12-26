@@ -173,7 +173,7 @@ class SkillRegistry:
                 return await self.core.llm.chat([
                     {"role": "system", "content": "你是哈基米的受控技能执行器。只完成技能要求，不解释内部机制。"},
                     {"role": "user", "content": prompt},
-                ], temperature=0.6, max_tokens=512)
+                ], temperature=0.6, max_tokens=1536)
 
         level = _LEVELS[manifest.min_level]
         if manifest.execution.type == "tool":
@@ -201,7 +201,7 @@ class SkillRegistry:
                         "不编造材料里没有的事实，不解释内部机制。"
                     )},
                     {"role": "user", "content": f"{instruction}\n\n材料：\n{payload}"},
-                ], temperature=0.3, max_tokens=520)
+                ], temperature=0.3, max_tokens=1536)
             return str(out).strip() if out else ""
         except Exception:
             logger.exception("Skill %s 整理失败（已隔离）", manifest.id)

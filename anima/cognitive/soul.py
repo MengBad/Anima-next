@@ -77,10 +77,16 @@ def _tanh(x: float) -> float:
 
 
 def map_max_tokens(expression_desire: float) -> int:
-    """表达欲 → max_tokens: 80 (低) ~ 400 (高)。"""
-    # expression_desire ∈ [-1, 1] → [80, 400]
+    """表达欲 → max_tokens: 1536 (低) ~ 2560 (高)。
+
+    2026-12-03：原 80~400 是为非推理模型设计的。主力切到
+    gemini-4-hydrogen（推理模型）后，reasoning_tokens 实测 623~1138，
+    80~400 会被 reasoning 吃光导致 content 空 → "卡壳"兜底。
+    抬高到 1536~2560，确保 reasoning 吃完仍有额度生成正文。
+    """
+    # expression_desire ∈ [-1, 1] → [1536, 2560]
     normalized = (expression_desire + 1.0) / 2.0  # [0, 1]
-    return int(80 + normalized * 320)
+    return int(1536 + normalized * 1024)
 
 
 def map_temperature(creativity: float) -> float:

@@ -118,7 +118,7 @@ async def run_daily_consolidation(core, now: float | None = None) -> dict:
                                       "第三人称的长期要点（≤60字，只保留会随时间仍有意义的"
                                       "事实/偏好/事件，忽略寒暄与玩梗），直接输出要点本身。")},
                          {"role": "user", "content": src}],
-                        temperature=0.3, max_tokens=120),
+                        temperature=0.3, max_tokens=1536),
                     timeout=30)
             gist = gist.strip().strip('"')
         except Exception:

@@ -265,18 +265,11 @@ class ReActLoop:
         只做「披露」，不改写答案内容：不加脚注等于让一个无日期的检索结论看起来像
         永恒事实，这对时效类问题是最常见的误导来源。
         """
-        if not self.freshness_footer or not content:
-            return content
-        if is_placeholder_reply(content):
-            # 占位串不是回答，补时间口径毫无意义；更糟的是拼接后会变成
-            # `（思考中...）（以上来自联网检索；…）`，让下游「精确相等」守卫失效（09-18）。
-            return content
-        if not self._freshness_tools_used:
-            return content
-        if _DATE_TOKEN_RE.search(content):
-            return content
-        stamp = datetime.date.today().isoformat()
-        return content + _FRESHNESS_FOOTER.format(date=stamp)
+        # 2026-12-02：用户明确要求回复里不标注来源/日期。
+        # 原先这里会拼 _FRESHNESS_FOOTER（"刚在网上翻的喵，那边没写日期…"），
+        # 即使用户反复要求删除也照拼不误 —— 直接禁用，时效由内部判断即可。
+        # 保留原逻辑的入口判断仅为兼容旧测试对签名的断言。
+        return content
 
     def _llm_fault_counts(self) -> tuple[int, int, int] | None:
         """上游故障三项一手计数快照；**任一项读不到即返回 None**（fail-closed）。
@@ -495,7 +488,10 @@ class ReActLoop:
 
     async def run(self, messages: list[dict],
                   temperature: float = 0.8,
-                  max_tokens: int = 512) -> str:
+                  # 2026-12-03：gemini-4-hydrogen 是推理模型，reasoning_tokens 会先吃满
+                  # max_tokens。实测 512/1024 时 4/5 次 content 为空（finish=length），
+                  # 2048 时 4/4 正常。调大默认值避免「卡壳」兜底话术频发。
+                  max_tokens: int = 2048) -> str:
         """执行 ReAct 循环，返回最终回复文本。
 
         Args:
@@ -693,7 +689,7 @@ class ReActLoop:
                     "根据上面工具结果，用一两句哈基米口吻给出最终回答。回答务必基于工具返回的内容，"
                     "并遵守：① 区分「检索查到的」与「你自己已知的」，不确定不要混为一谈；"
                     "② 若搜索结果没给出明确日期、或明显是旧信息，要明确说“这条比较旧/时效不确定”，"
-                    "不要把它当最新事实自信断言；③ 涉及时间/新闻/价格等时效内容，最好带上你依据的日期或来源；"
+                    "不要把它当最新事实自信断言；③ 时效你自己内部判断即可，不要把来源/日期写进回复；"
                     "④ 若工具没拿到有用信息，就老实说没查到，不要编造，也不要输出空话。"
                 ),
             })

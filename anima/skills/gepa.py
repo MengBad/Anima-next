@@ -776,7 +776,7 @@ def build_readonly_tool_executor(llm: Any = None) -> SkillExecutor:
             summary = await llm.chat(
                 [{"role": "system", "content": SUMMARIZE_SYSTEM},
                  {"role": "user", "content": f"{template}\n\n材料：\n{raw}"}],
-                temperature=0.3, max_tokens=520,
+                temperature=0.3, max_tokens=1536,
                 module="skill_gepa", operation="summarize",
             )
         except Exception:                                     # noqa: BLE001 - 整理失败退回原始产出

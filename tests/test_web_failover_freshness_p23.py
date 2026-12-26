@@ -151,6 +151,7 @@ async def test_channels_respond_but_empty_is_not_reported_as_outage(monkeypatch)
 # ---------------------------------------------------------------------------
 
 async def test_freshness_guidance_injected_after_web_tool():
+    """2026-12-02 用户要求回复不标来源/日期：内部时效约束保留，但输出不追加脚注。"""
     llm = _ScriptedLLM([
         {"content": "", "tool_calls": [_tool_call("search_web", '{"query":"x"}')]},
         {"content": "结论是甲。", "tool_calls": []},
@@ -159,12 +160,11 @@ async def test_freshness_guidance_injected_after_web_tool():
     out = await loop.run([{"role": "system", "content": "s"},
                           {"role": "user", "content": "问"}])
 
-    # 第二次结构化调用的消息里应带上时效约束
+    # 内部时效约束仍在，但不写进回复
     second = llm.calls[1][1]
     assert any(_FRESHNESS_GUIDANCE == (m or "") for m in second)
-    # 回答无日期 → 追加时效脚注（断言模板本体，不写死措辞）
     assert out.startswith("结论是甲。")
-    assert _FRESHNESS_FOOTER.split("{date}")[0] in out
+    assert _FRESHNESS_FOOTER.split("{date}")[0] not in out
 
 
 async def test_freshness_guidance_injected_only_once():
@@ -219,7 +219,7 @@ async def test_footer_can_be_disabled_by_switch():
 
 
 async def test_footer_added_on_max_round_finalize_path():
-    """触顶收尾路径同样要有时效披露（此前只有该路径有约束、现在两条都有脚注）。"""
+    """触顶收尾路径同样不追加时效脚注（2026-12-02 用户要求回复不标来源/日期）。"""
     llm = _ScriptedLLM([
         {"content": "", "tool_calls": [_tool_call("search_web", '{"q":"1"}', "c1")]},
         {"content": "", "tool_calls": [_tool_call("search_web", '{"q":"2"}', "c2")]},
@@ -230,9 +230,8 @@ async def test_footer_added_on_max_round_finalize_path():
     out = await loop.run([{"role": "user", "content": "q"}])
     assert loop._hit_max_rounds is True
     assert "整理后的结论" in out
-    # 断言「脚注确已追加」用模板本体（不写死措辞，避免改文案即改测试）
     head = _FRESHNESS_FOOTER.split("{date}")[0]
-    assert head and head in out, f"触顶收尾路径未追加时效脚注: {out!r}"
+    assert head not in out, f"按 12-02 要求触顶收尾路径不应追加时效脚注: {out!r}"
 
 
 def test_footer_text_mentions_fetch_time():

@@ -739,7 +739,7 @@ class AgentExecutor:
             with llm_scope("agent", "verify"):
                 raw = await asyncio.wait_for(
                     llm.chat([{"role": "user", "content": prompt}],
-                             temperature=0.0, max_tokens=120),
+                             temperature=0.0, max_tokens=1536),
                     timeout=self.VERIFY_TIMEOUT,
                 )
         except Exception as e:  # noqa: BLE001 - 验收器故障不阻塞主流程

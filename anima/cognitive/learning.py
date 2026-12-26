@@ -490,7 +490,7 @@ class SelfLearning:
 
         try:
             messages = [{"role": "user", "content": prompt}]
-            result = await llm.chat(messages, temperature=0.7, max_tokens=120)
+            result = await llm.chat(messages, temperature=0.7, max_tokens=1536)
             if result and len(result) > 5:
                 if await self._reflection_is_duplicate(llm, result):
                     logger.info(

@@ -273,7 +273,7 @@ class ReplyLearning:
         )
         try:
             text = await llm.chat([{"role": "user", "content": prompt}],
-                                  temperature=0.3, max_tokens=120)
+                                  temperature=0.3, max_tokens=1536)
             if not text:
                 return None
             text = text.strip()

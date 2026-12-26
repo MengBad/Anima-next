@@ -355,7 +355,7 @@ class EngineSylannAdapter(SylannAdapter):
             with llm_scope("sylann", "assessor"):
                 return await client.chat(
                     [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                    temperature=0.2, max_tokens=256,
+                    temperature=0.2, max_tokens=1536,
                 )
 
         embedder = getattr(getattr(self.core, "vector_memory", None), "embedding", None)

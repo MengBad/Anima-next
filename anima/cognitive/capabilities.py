@@ -379,7 +379,7 @@ class CapabilityManager:
             "严格按照你自己写的使用方法给出高质量结构化结果。直接输出结果即可。"
         )
         try:
-            result = await llm.chat([{"role": "user", "content": prompt}], temperature=0.6, max_tokens=512)
+            result = await llm.chat([{"role": "user", "content": prompt}], temperature=0.6, max_tokens=1536)
             return result or "能力执行未返回结果"
         except Exception:
             logger.exception("能力执行失败")

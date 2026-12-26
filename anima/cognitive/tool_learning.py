@@ -119,7 +119,7 @@ class ToolLearning:
             '只输出 JSON：{"rule": "..."}'
         )
         try:
-            text = await llm.chat([{"role": "user", "content": prompt}], temperature=0.4, max_tokens=120)
+            text = await llm.chat([{"role": "user", "content": prompt}], temperature=0.4, max_tokens=1536)
             if not text:
                 return None
             text = text.strip()

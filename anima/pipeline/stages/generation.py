@@ -1574,7 +1574,7 @@ async def generation_stage(ctx: PipelineContext) -> StageResult:
     try:
         _soul_params = ctx.meta.get("soul_params") or {}
         _temperature = _soul_params.get("temperature", 0.8)
-        _max_tokens = _soul_params.get("max_tokens", 512)
+        _max_tokens = _soul_params.get("max_tokens", 2048)  # 2026-12-03: gemini推理模型需≥2048，512会吃满reasoning导致content空
 
         # B3 秘密注入：根据当前用户的活跃秘密隐式调整生成参数（不直接暴露秘密内容）
         # B5 意外泄露：疲惫/兴奋时极低概率说漏嘴，泄露后标记 exposed 并注入内容
@@ -1708,7 +1708,7 @@ async def generation_stage(ctx: PipelineContext) -> StageResult:
             )},
         ]
         try:
-            corrected = await react.run(retry_messages, temperature=0.7, max_tokens=512)
+            corrected = await react.run(retry_messages, temperature=0.7, max_tokens=2048)  # 2026-12-03: 同上游推理token原因
         except Exception:
             logger.exception("人格纠偏重试异常，使用本地降级回复")
             corrected = None

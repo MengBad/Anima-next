@@ -5,7 +5,7 @@
 
 设计要点：
 - 仅当 ``len(text) >= min_len`` 才调 LLM，过滤 "666"/emoji/单字等无信息消息；
-- ``temperature=0``、``max_tokens=256``，单次抽取 token 开销极小；
+- ``temperature=0``、``max_tokens=1536``，单次抽取 token 开销极小；
 - 任何异常/空返回都静默降级为 ``[]``，**绝不中断 Pipeline 或拖慢回复**
   （调用方用 ``asyncio.create_task`` 后台跑，本函数失败不影响回复）。
 """
@@ -128,7 +128,7 @@ async def extract_user_facts(
 
     try:
         resp = await llm.chat_structured(
-            messages, EXTRACT_TOOLS, temperature=0.0, max_tokens=256
+            messages, EXTRACT_TOOLS, temperature=0.0, max_tokens=1536
         )
     except Exception:
         logger.exception("extract_user_facts 请求异常")

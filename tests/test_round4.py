@@ -233,12 +233,12 @@ class TestSoulSystem:
     def test_param_mapping(self):
         """参数映射正确。"""
         from anima.cognitive.soul import map_max_tokens, map_temperature, map_memory_top_k
-        # 低能量 → 低参数
-        assert map_max_tokens(-1.0) == 80
+        # 低能量 → 低参数（2026-12-03 推理模型预算上调：1536~2560）
+        assert map_max_tokens(-1.0) == 1536
         assert map_temperature(-1.0) == 0.5
         assert map_memory_top_k(-1.0) == 2
         # 高能量 → 高参数
-        assert map_max_tokens(1.0) == 400
+        assert map_max_tokens(1.0) == 2560
         assert map_temperature(1.0) == 1.0
         assert map_memory_top_k(1.0) == 8
 

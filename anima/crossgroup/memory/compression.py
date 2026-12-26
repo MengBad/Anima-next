@@ -391,7 +391,7 @@ class CompressionEngine:
                                                  "不要新增信息。只输出这一句。"},
                     {"role": "user", "content": joined},
                 ],
-                temperature=0.2, max_tokens=120,
+                temperature=0.2, max_tokens=1536,
             )
             text = resp if isinstance(resp, str) else \
                 (getattr(resp, "content", None) or "")
