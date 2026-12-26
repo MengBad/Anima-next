@@ -1195,7 +1195,10 @@ class OneBot11Adapter(Module):
             logger.debug("[出站告警] 构造通知失败（忽略）", exc_info=True)
 
     def _flush_persisted_alerts(self) -> None:
-        """通道恢复后补发落盘告警。只在发送成功后调用，避免自我放大。"""
+        """通道恢复后补发落盘告警。只在发送成功后调用，避免自我放大。
+
+        2026-12-16（C）：积压不再逐条灌进队列，合并成一条汇总（只带最新一条原文）。
+        """
         try:
             texts = self._drain_persisted_alerts()
             if not texts:
@@ -1203,14 +1206,20 @@ class OneBot11Adapter(Module):
             import asyncio
             from anima.core.owner_notify import get_owner_notifier
             notifier = get_owner_notifier(getattr(self, "core", None))
+            if len(texts) == 1:
+                summary = texts[-1]
+            else:
+                summary = (
+                    f"通道恢复了喵。断线期间积压 {len(texts)} 条出站告警，"
+                    f"最新一条：{texts[-1]}"
+                )
             loop = asyncio.get_running_loop()
-            for t in texts[:5]:
-                task = loop.create_task(notifier.notify("normal", t, source="outbound_alert_backlog"))
-                self._outbound_alert_tasks = getattr(self, "_outbound_alert_tasks", set())
-                self._outbound_alert_tasks.add(task)
-                task.add_done_callback(self._outbound_alert_tasks.discard)
-                task.add_done_callback(lambda x: x.exception() if not x.cancelled() else None)
-            logger.info("[出站告警] 通道恢复，补发 %d 条积压告警", min(len(texts), 5))
+            task = loop.create_task(notifier.notify("normal", summary, source="outbound_alert_backlog"))
+            self._outbound_alert_tasks = getattr(self, "_outbound_alert_tasks", set())
+            self._outbound_alert_tasks.add(task)
+            task.add_done_callback(self._outbound_alert_tasks.discard)
+            task.add_done_callback(lambda x: x.exception() if not x.cancelled() else None)
+            logger.info("[出站告警] 通道恢复，积压 %d 条合并为 1 条补发", len(texts))
         except Exception:
             logger.debug("[出站告警] 补发失败（忽略）", exc_info=True)
 
@@ -1527,8 +1536,14 @@ class OneBot11Adapter(Module):
             "auto_escape": auto_escape,
             id_key: target_id,
         }
+        # A 重入隔离（2026-12-16）：通知类消息带 suppress_failure_alert 标记，
+        # 它自身发送失败时不再触发 _alert_outbound_failure，避免 告警→发送失败→告警 自激。
+        _suppress_alert = False
         if extra:
-            params.update(extra)
+            extra_copy = dict(extra)
+            _suppress_alert = bool(extra_copy.pop("suppress_failure_alert", False))
+            if extra_copy:
+                params.update(extra_copy)
 
         self.outbound_attempts += 1
         self.last_outbound_at = time.time()
@@ -1582,8 +1597,9 @@ class OneBot11Adapter(Module):
                 logger.warning(
                     "WS 重试失败且 HTTP 通道不可用（426），放弃本次发送: %s", action)
                 self._record_outbound(False, "OneBot 未返回成功回执（WS 失败 + 无 HTTP 回退）")
-                self._alert_outbound_failure(
-                    f"{self._last_ws_failure_kind or 'unknown'}（WS 失败，HTTP 未启用）")
+                if not _suppress_alert:
+                    self._alert_outbound_failure(
+                        f"{self._last_ws_failure_kind or 'unknown'}（WS 失败，HTTP 未启用）")
                 return None
             logger.warning("WS action 重试 %d 次仍失败，尝试 HTTP 回退", retry)
 
@@ -1615,7 +1631,8 @@ class OneBot11Adapter(Module):
         self._record_outbound(False, "OneBot 未返回成功回执")
         # 2026-11-27：出站失败即时私聊 owner（owner_notify urgent 自带频控/冷却），
         # 不再只靠每天写故障工单——那样 owner 要等一天才知道 bot 发不出消息。
-        self._alert_outbound_failure(str(last_error or "OneBot 未返回成功回执"))
+        if not _suppress_alert:
+            self._alert_outbound_failure(str(last_error or "OneBot 未返回成功回执"))
         return None
 
     async def send_group_msg(

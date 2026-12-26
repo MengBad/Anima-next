@@ -66,6 +66,8 @@ logger = logging.getLogger("anima.core.owner_notify")
 #: 逐条私聊就是 5 条消息 —— 那正是「防刷屏纪律」要防的东西。
 #: 60 秒是「够快让人看见」和「不轰炸」的折中。
 URGENT_MIN_INTERVAL_SEC = 60.0
+#: 相邻两次 flush 投递的最小间隔（2026-12-16）。通道恢复后积压告警不再每 tick 倾泻。
+FLUSH_MIN_INTERVAL_SEC = 60.0
 
 #: 普通通知的队列上限（超出丢弃最旧）。
 #:
@@ -156,7 +158,11 @@ class OwnerNotifier:
         sent = False
         for oid in owners:
             try:
-                await self.core.gateway.send(OutboundMsg("private", int(oid), text))
+                # 2026-12-16：打标 —— 通知自身的发送失败不得再触发「出站失败告警」，
+                # 否则 失败→告警→告警发送失败→再告警 自激成灾（A 重入隔离）。
+                await self.core.gateway.send(
+                    OutboundMsg("private", int(oid), text,
+                                extra={"suppress_failure_alert": True}))
                 sent = True
             except Exception:  # noqa: BLE001
                 logger.warning("[owner私聊] 发送失败 owner=%s", oid, exc_info=True)
@@ -191,7 +197,14 @@ class OwnerNotifier:
             if not isinstance(q, list):
                 q = []
                 st["queue"] = q
-            q.insert(0, {"text": body[:MAX_BODY_CHARS], "source": str(source or ""),
+            body_full = body[:MAX_BODY_CHARS]
+            for it in q:
+                if isinstance(it, dict) and it.get("text") == body_full:
+                    it["at"] = float(now)
+                    it["source"] = str(source or "")
+                    self._save()
+                    return True
+            q.insert(0, {"text": body_full, "source": str(source or ""),
                          "at": float(now), "urgent": True})
             if len(q) > NORMAL_QUEUE_MAX:
                 del q[NORMAL_QUEUE_MAX:]
@@ -266,7 +279,15 @@ class OwnerNotifier:
         if not isinstance(q, list):
             q = []
             st["queue"] = q
-        q.append({"text": body[:MAX_BODY_CHARS], "source": str(source or ""),
+        text = body[:MAX_BODY_CHARS]
+        # B：同文案已在队列 → 只刷新时间戳，不再堆第二份（旧实现堆到 20 份同文案）
+        for it in q:
+            if isinstance(it, dict) and it.get("text") == text:
+                it["at"] = float(now)
+                it["source"] = str(source or "")
+                self._save()
+                return True
+        q.append({"text": text, "source": str(source or ""),
                   "at": float(now)})
         # 丢最旧：新的更能反映当下状态
         if len(q) > NORMAL_QUEUE_MAX:
@@ -290,6 +311,8 @@ class OwnerNotifier:
         """把 `normal` 队列发出去。心跳每 tick 调一次。返回发送条数。
 
         `limit` 默认 3 —— 单次心跳最多发 3 条，避免一次把 20 条全倒出来。
+        2026-12-16 追加节流（C）：同文案只留最新；告警类积压成组只发最新一条；
+        相邻两次投递至少间隔 FLUSH_MIN_INTERVAL_SEC 秒。
         """
         st = self._load()
         q = st.get("queue") or []
@@ -302,6 +325,14 @@ class OwnerNotifier:
             return 0
 
         now = now if now is not None else time.time()
+        q = self._collapse_queue(q)
+        st["queue"] = q
+        if not q:
+            self._save()
+            return 0
+        last = float(st.get("last_flush_at") or 0.0)
+        if last and 0 <= now - last < FLUSH_MIN_INTERVAL_SEC:
+            return 0
         sent = 0
         remain: list[dict] = []
         for i, item in enumerate(q):
@@ -321,11 +352,29 @@ class OwnerNotifier:
                 break
         st["queue"] = remain
         if sent:
+            st["last_flush_at"] = now
             self._save()
             logger.info("[owner私聊] 已投递 %d 条（剩余 %d 条待发）", sent, len(remain))
         return sent
 
     # -- 观测 --------------------------------------------------------------
+
+    #: 出站告警的 source 标记（成组只发最新一条）
+    ALERT_SOURCES = ("outbound_failure", "outbound_alert_backlog", "channel_down")
+
+    def _collapse_queue(self, q: list) -> list[dict]:
+        """队列收敛（C）：同文案只留最新一份；告警类积压只留最新一条。"""
+        latest: dict[str, dict] = {}
+        for item in q:
+            if isinstance(item, dict) and str(item.get("text") or "").strip():
+                latest[str(item.get("text"))] = item
+        kept = [it for it in q
+                if isinstance(it, dict) and latest.get(str(it.get("text") or "")) is it]
+        alerts = [it for it in kept if str(it.get("source") or "") in self.ALERT_SOURCES]
+        if len(alerts) > 1:
+            drop = {id(a) for a in alerts[:-1]}
+            kept = [it for it in kept if id(it) not in drop]
+        return kept
 
     def status(self) -> dict[str, Any]:
         """快照（供 `/api/modules/status` 或调试）。"""
