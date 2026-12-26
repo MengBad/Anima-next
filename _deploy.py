@@ -285,9 +285,14 @@ WorkingDirectory={remote_root}
 ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1366x900x24" {remote_root}/venv/bin/python -m anima start --config {remote_root}/config.yaml
 Restart=on-failure
 RestartSec=10
-# 看门狗：事件循环死锁（CPU 自旋/同步阻塞）时收不到 WATCHDOG=1 心跳，
-# systemd 自动 SIGKILL 重启，无需人工干预。
-WatchdogSec=120
+# 2026-12-01 停用 systemd 层看门狗（曾导致每 120s SIGABRT 的崩溃循环）：
+#   · Anima 自身有应用级监控 anima/watchdog.py（事件循环 lag 计数进 health_history）；
+#   · unit 用 xvfb-run 包装 ExecStart（x_browser 需有头模式），
+#     sd_notify 的 WATCHDOG=1 无法从被包装的 python 送到 systemd；
+#   · 于是 systemd 永远收不到心跳，每 WatchdogSec 必杀一次 —— 实测 NRestarts=67。
+# 若将来要让 systemd 看门狗真正生效，必须先去包装（或改用 Type=notify-reload +
+# 在 python 内直接 sd_notify），不能只把这一行加回来。
+# WatchdogSec=120
 StandardOutput=journal
 StandardError=journal
 
