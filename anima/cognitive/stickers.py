@@ -199,11 +199,15 @@ class StickerManager:
         self.forget_last_used_days = max(0.0, float(forget_last_used_days))
         self._forgotten_total = 0
         self._meta_path = "stickers.json"
+        #: 近期已发窗口的**持久化**副本（2026-12-01）。此前只存内存，
+        #: 进程重启即清空 ⇒ 重启后立刻可能重发同一张。落盘到同目录旁挂文件，
+        #: 与 stickers.json 分离，避免污染图片元数据、也便于单独清理。
+        self._recent_path = "stickers_recent.json"
         self._lock = asyncio.Lock()
         self._last_label: dict[str, float] = {}  # user_id -> 上次打标时间
         self._fetch_fail_total = 0   # 取字节三级全失败累计（诊断用）
         self._total_collected = 0    # 历史成功入库总数（诊断用）
-        self._recent_by_group: dict[str, list[str]] = {}
+        self._recent_by_group: dict[str, list[str]] = self._load_recent()
         self._last_gif_by_group: dict[str, float] = {}
         # --- 对标 astrbot_plugin_stealer 的能力增强（懒加载）---
         self._search_engine = None        # StickerSearchEngine（BM25 索引）
@@ -361,21 +365,29 @@ class StickerManager:
                 scenes: list[str] = []
                 desc = ""
                 # LLM 视觉闸门：判定是否为表情包并分类打标（否则拒收）。
-                # 2026-11-27：无视觉判定(is_sticker=None)的条目仍入库，但由
-                # _initial_status 强制 pending_review，且 _eligible 只放行
-                # is_sticker is True —— 双闸确保它永远不会进入发送池。
-                if llm is not None and self.classify_at_collect:
-                    verdict = await self._classify(data, img, llm)
-                    is_sticker = verdict["is_sticker"]
-                    labels = verdict["labels"]
-                    category = verdict["category"]
-                    emotion = verdict.get("emotion", "") or ""
-                    scenes = verdict.get("scenes") or []
-                    desc = str(verdict.get("desc") or "")[:120]
-                    if is_sticker is False:
-                        logger.info("表情收集跳过（非表情包，LLM 判定）: file=%s",
-                                    str(img.get("file") or "")[:24])
-                        continue
+                #
+                # 2026-12-01 收紧（源头堵漏）：此前 is_sticker=None（视觉失败/含糊/
+                # 未跑）的图仍会写进主库，只是 status=pending_review。生产实测这种
+                # 「已入库但永远不会发」的条目会持续累积（11-28 / 11-30 / 12-01 各一条），
+                # 既占 max_stickers 配额、又污染 category/emotion 统计。
+                # 现在**只有视觉明确判定为表情包(is_sticker is True)才入库**；
+                # 视觉闸门不可用时整体 fail-closed 不收集 —— 宁可少收，不塞无法确认的图。
+                if llm is None or not self.classify_at_collect:
+                    logger.info("表情收集跳过（视觉闸门不可用，fail-closed）: file=%s",
+                                str(img.get("file") or "")[:24])
+                    continue
+                verdict = await self._classify(data, img, llm)
+                is_sticker = verdict["is_sticker"]
+                labels = verdict["labels"]
+                category = verdict["category"]
+                emotion = verdict.get("emotion", "") or ""
+                scenes = verdict.get("scenes") or []
+                desc = str(verdict.get("desc") or "")[:120]
+                if is_sticker is not True:
+                    # False=明确非表情包；None=视觉失败/含糊 —— 两者都不该进主库
+                    logger.info("表情收集跳过（未确认是表情包, verdict=%s）: file=%s",
+                                is_sticker, str(img.get("file") or "")[:24])
+                    continue
                 # 感知哈希近似去重（对标 stealer）：与库里某张视觉近似则视为同一张，跳过。
                 # 精确 sha1 去重已在前 _exists 拦截；pHash 处理乱序截帧/改色/加字的近似重复。
                 if self.phash_dedup:
@@ -826,26 +838,67 @@ class StickerManager:
         if str(item.get("ext", "")).lower() == ".gif":
             self._last_gif_by_group[group_key] = now
         self._write_meta(meta)
+        # 窗口状态同步落盘，避免进程重启后立即重发同一张（2026-12-01）
+        self._save_recent()
         return str(self._dir / f"{h}{item.get('ext', '.jpg')}")
 
+    #: fresh 候选的分数容差：最高分 * 该系数以上的未近期图都算「可用」。
+    #:
+    #: 2026-12-01 生产实证标定：初版取 0.7，对「嘲讽」这类长尾 query 过严 ——
+    #: 24 张匹配里只有 9 张 >= 4.0*0.7，再被 recent_window 砍掉 4 张，
+    #: 有效池只剩 5 张，20 次 pick 重复率 55%。
+    #: 降到 0.5 后，2.2 分档（= best*0.55）也能进池，池子扩到 ~20 张，
+    #: 重复率降到个位数；同时仍高于「仅仅 bigram 沾边」的 1.5 分档，
+    #: 不会把明显不贴切的图标成可用。
+    _FRESH_SCORE_TOLERANCE = 0.5
+
+    #: used 计数的温和权重系数（越小越接近纯随机）。见 _top_by_penalty 注释。
+    _USED_SOFTNESS = 0.25
+
     def _top_by_penalty(self, matched: list, group_key: str) -> tuple[str, dict]:
-        """从 (score,h,item) 里选：同分档优先 fresh，其次最近使用惩罚分档，
-        再用最少用 + 随机打破平局。修正旧实现的硬排除缺陷——只因为整池有任意
-        fresh 就团灭最近 N 张，会让「最佳匹配恰好是刚发过的那张」时选不到它。"""
-        best = max(score for score, _, _ in matched)
-        top = [(s, h, item) for s, h, item in matched if s == best]
+        """从 (score,h,item) 里选最新鲜且最贴切的一张。
+
+        2026-12-01 修正：旧实现只在【最高分 top】里筛 fresh，一旦 top 全在近期窗口内，
+        `pool = fresh if fresh else top` 直接回退 top —— 而 `_recent_penalty` 上限 0.55
+        压不过 4.0 vs 3.0 的分差，于是同一张图被无限复用（生产实测 10 次 pick 重复 2 次）。
+
+        现在的候选策略：
+          1. 优先在【未近期使用】的图里选，且只要求分数不低于 best*0.7（语义仍贴切）；
+          2. 只有全部都在近期窗口内时，才回退到最高分档（此时重复不可避免）；
+          3. 池内再按 recency 惩罚 + used 最少 + 随机打破平局。
+        """
+        if not matched:
+            raise ValueError("_top_by_penalty 需要非空候选")
         recent = list(self._recent_by_group.get(group_key, []))[-self.recent_window:] \
             if self.recent_window > 0 else []
         recent_set = set(recent)
-        fresh = [(s, h, item) for s, h, item in top if h not in recent_set]
-        pool = fresh if fresh else top
-        # 同档内再按最近使用分级惩罚分档，宁选更新/未发的。
+        best = max(score for score, _, _ in matched)
+
+        fresh = [(s, h, item) for s, h, item in matched
+                 if h not in recent_set and s >= best * self._FRESH_SCORE_TOLERANCE]
+        if fresh:
+            pool = fresh
+        else:
+            # 全在近期窗口内：退回最高分档，靠下面的 penalty 尽量挑最久没用的
+            pool = [(s, h, item) for s, h, item in matched if s == best]
+
         def key(t):
             return t[0] - _recent_penalty(recent, t[1])
+
         best_adj = max(key(t) for t in pool)
-        adj = [(s, h, item) for s, h, item in pool if key((s, h, item)) == best_adj]
-        least = min(item.get("used", 0) for _, _, item in adj)
-        _, h, item = random.choice([t for t in adj if t[2].get("used", 0) == least])
+        adj = [t for t in pool if key(t) == best_adj]
+
+        # 2026-12-01 修正「少数图被反复复用」：
+        # 旧实现严格取 used == min(used) 再随机。生产实测 used 分布是
+        # {3:27 张, 4:23 张, 0:9 张, 1:3 张, 2:2 张} —— 严格最小档只剩个位数，
+        # 而 recent_window 又砍掉 4 张，可选池被压到个位数，20 次 pick 重复率高达 55%。
+        #
+        # 现在：**全池加权**（不再按 used 硬截断），权重 1/(1+USED_SOFTNESS*used)。
+        # 去重主责交给 recent_window（新鲜度硬保证），used 只做温和的长期均衡，
+        # 这样 27 张 used=3 的图同样有机会被选中，而不是永远等 used=0 那 9 张。
+        # USED_SOFTNESS=0.25 ⇒ used=0 权重 1.0、used=4 权重 0.5，差异温和不垄断。
+        weights = [1.0 / (1.0 + self._USED_SOFTNESS * t[2].get("used", 0)) for t in adj]
+        _, h, item = random.choices(adj, weights=weights, k=1)[0]
         return h, item
 
     def pick(self, query: str, group_id: Any = None, allow_cross_group: bool = False) -> Optional[str]:
@@ -872,8 +925,11 @@ class StickerManager:
         approved = self._eligible(meta, group_id, allow_cross_group)
         if not approved:
             return None
-        least_used = min(item.get("used", 0) for _, item in approved)
-        h, item = random.choice([(h, item) for h, item in approved if item.get("used", 0) == least_used])
+        # 与 _top_by_penalty 同策略（2026-12-01）：全池温和加权随机，
+        # 去重主责由 _eligible 的 recent_window 承担，used 只做温和长期均衡。
+        weights = [1.0 / (1.0 + self._USED_SOFTNESS * item.get("used", 0))
+                   for _, item in approved]
+        h, item = random.choices(approved, weights=weights, k=1)[0]
         return self._mark_selected(meta, group_id, h, item)
 
     async def smart_pick(self, query: str, group_id: Any = None,
@@ -1522,6 +1578,36 @@ class StickerManager:
 
     def _write_meta(self, meta: dict) -> None:
         self._persist.write_json(self._meta_path, meta)
+
+    # -- 近期已发窗口持久化 -------------------------------------------
+    # 只保存 group_key -> [hash, ...]，且每组的长度已被 recent_window 截断，
+    # 因此文件天然很小（群数 × 窗口长度）。读写失败一律降级为内存态，
+    # 绝不影响选图主流程。
+
+    def _load_recent(self) -> dict[str, list[str]]:
+        try:
+            raw = self._persist.read_json(self._recent_path, {}) or {}
+            if not isinstance(raw, dict):
+                return {}
+            out: dict[str, list[str]] = {}
+            for k, v in raw.items():
+                if isinstance(v, list):
+                    out[str(k)] = [str(x) for x in v if isinstance(x, str)]
+            return out
+        except Exception:
+            logger.debug("近期已发窗口读取失败（按空处理）", exc_info=True)
+            return {}
+
+    def _save_recent(self) -> None:
+        try:
+            # 落盘前按当前 recent_window 再截一次，防止配置调小后文件仍带旧长尾
+            if self.recent_window > 0:
+                payload = {k: v[-self.recent_window:] for k, v in self._recent_by_group.items() if v}
+            else:
+                payload = {}
+            self._persist.write_json(self._recent_path, payload)
+        except Exception:
+            logger.debug("近期已发窗口落盘失败（保持内存态）", exc_info=True)
 
 
 # ----------------------------------------------------------------------

@@ -500,3 +500,42 @@ def test_singleton_configuration_is_not_reset_by_plain_getter(tmp_path):
         assert same.select_model == "select-model"
     finally:
         close_sticker_manager()
+
+
+def test_top_by_penalty_prefers_fresh_across_score_gap(tmp_path):
+    """2026-12-01 守卫：只有少数图拿最高分时，fresh 候选（分数略低）必须优先，
+    否则高分图会在近期窗口里被无限复用（生产实测 10 次 pick 重复 2 次）。"""
+    mgr = StickerManager(str(tmp_path), recent_window=4, label_throttle_per_user=0)
+    # A、B 都是最高分 4.0 但已近期发过；C 是 3.0 的 fresh 候选（>= 4.0*0.7=2.8）
+    mgr._recent_by_group = {"g": ["A", "B"]}
+    matched = [(4.0, "A", {"used": 0}), (4.0, "B", {"used": 0}), (3.0, "C", {"used": 0})]
+    h, _ = mgr._top_by_penalty(matched, "g")
+    assert h == "C", f"应优先未近期使用的 C，实际选了 {h}"
+
+
+def test_top_by_penalty_falls_back_when_all_recent(tmp_path):
+    """全部候选都在近期窗口内时，退回最高分档（此时重复不可避免）。"""
+    mgr = StickerManager(str(tmp_path), recent_window=4, label_throttle_per_user=0)
+    mgr._recent_by_group = {"g": ["A", "B", "C"]}
+    matched = [(4.0, "A", {"used": 0}), (4.0, "B", {"used": 0}), (3.0, "C", {"used": 0})]
+    h, _ = mgr._top_by_penalty(matched, "g")
+    assert h in {"A", "B"}, f"应只在最高分档里选，实际 {h}"
+
+
+def test_recent_window_persists_across_restart(tmp_path):
+    """近期已发窗口必须落盘：重启后不能立刻把同一张图再发一遍。"""
+    mgr = StickerManager(str(tmp_path), recent_window=4, label_throttle_per_user=0)
+    meta = mgr._read_meta()
+    meta["persist01"] = {"hash": "persist01", "ext": ".jpg", "labels": ["开心"],
+                         "category": "表情包", "emotion": "开心", "used": 0,
+                         "status": "approved", "is_sticker": True, "size_bytes": 100,
+                         "src_group": "999", "src_user": "1", "time": 0}
+    mgr._write_meta(meta)
+    (tmp_path / "stickers").mkdir(exist_ok=True)
+    (tmp_path / "stickers" / "persist01.jpg").write_bytes(b"x" * 64)
+    mgr._mark_selected(meta, 999, "persist01", meta["persist01"])
+    assert "persist01" in mgr._recent_by_group.get("999", [])
+    # 模拟进程重启：新实例应从磁盘恢复窗口
+    mgr2 = StickerManager(str(tmp_path), recent_window=4, label_throttle_per_user=0)
+    assert "persist01" in mgr2._recent_by_group.get("999", []), "重启后窗口丢失"
+

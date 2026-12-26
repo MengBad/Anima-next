@@ -68,16 +68,20 @@ async def test_classify_accepts_sticker(mgr):
 
 
 @pytest.mark.asyncio
-async def test_classify_failure_keeps_unknown(mgr):
+async def test_classify_failure_does_not_store(mgr):
+    """视觉闸门异常 ⇒ 拒收，不入主库（2026-12-01 契约反转）。
+
+    旧行为是「视觉挂了也不丢图，按 unknown 入库存」，但生产实测这类条目只会
+    永久停在 pending_review：既发不出去（_eligible 只放行 is_sticker is True），
+    又占 max_stickers 配额、污染 category/emotion 统计。
+    现在统一 fail-closed：拿不到视觉确认就不收。
+    """
     class BoomVision(FakeVision):
         async def classify(self, *a, **k):
             raise RuntimeError("boom")
 
     await _collect(mgr, BoomVision({"is_sticker": True}), llm=object())
-    assert mgr.count() == 1  # 视觉挂了也不丢图，按 unknown 入库存
-    item = next(iter(mgr._read_meta().values()))
-    assert item["is_sticker"] is None
-    assert item["labels"] == []
+    assert mgr.count() == 0, "视觉失败时不应入库"
 
 
 @pytest.mark.asyncio
